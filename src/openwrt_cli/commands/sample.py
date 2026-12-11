@@ -271,3 +271,42 @@ def sample_run(
             journal.close()
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
+
+
+@sample_app.command("query", help=_("help.sample.query"))
+def sample_query(
+    ctx: typer.Context,
+    source: str = typer.Argument(..., help=_("help.sample.query_source")),
+    since: str | None = typer.Option(None, "--since", help=_("help.since")),
+    until: str | None = typer.Option(None, "--until", help=_("help.until")),
+    profile: str | None = typer.Option(None, "--profile", help=_("help.sample.profile")),
+    subject: str | None = typer.Option(None, "--subject", help=_("help.sample.query_subject")),
+    limit: int = typer.Option(100, "--limit", help=_("help.sample.query_limit")),
+    offset: int = typer.Option(0, "--offset", help=_("help.sample.query_offset")),
+    cursor: str | None = typer.Option(None, "--cursor", help=_("help.sample.query_cursor")),
+    format: FormatOpt = None,
+) -> None:
+    from openwrt_cli.mcp.handlers import samples_query
+
+    app = apply_opts(get_app(ctx), format, False)
+    cfg = app.cfg
+    if profile is not None:
+        try:
+            cfg = connection_for(cfg, profile)
+        except ProfileError:
+            fail(app, t("err.profile_missing", name=profile), error="profile_missing", exit_code=2)
+    result = samples_query(
+        cfg,
+        source=source,
+        since=since,
+        until=until,
+        subject=subject,
+        limit=limit,
+        offset=offset,
+        cursor=cursor,
+    )
+    if not result.ok:
+        err = result.data.get("error") if isinstance(result.data, dict) else None
+        extra = {k: v for k, v in (result.data or {}).items() if k != "error"} if isinstance(result.data, dict) else None
+        fail(app, result.message or t("msg.exec_fail", error="samples_query"), error=err, extra=extra, exit_code=2)
+    emit(app.console, result, app.format)

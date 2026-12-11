@@ -84,6 +84,7 @@ With complete coverage, this yields **1 / 2 = 50% TCP 建连超时率**. The DNS
 
 | Tool | Risk |
 |---|---|
+| `network_set_dhcp_mode` | Change LAN DHCPv4 mode with a two-call confirmation. Applying may briefly interrupt DNS. |
 | `network_set_static_lease` | Reserve an IPv4 address by MAC and apply the DHCP configuration |
 | `network_set_hostname` | Bandix name only |
 | `system_hostname` | System hostname |
@@ -93,8 +94,27 @@ With complete coverage, this yields **1 / 2 = 50% TCP 建连超时率**. The DNS
 | `network_reload` | Brief connectivity loss |
 | `service_action` | start/stop/restart/reload/enable/disable |
 | `passwall2_node_*` / `passwall2_acl_*` | `apply` is a second write |
+| `passwall2_forwarding_set` | Preview and confirm global TCP/UDP forwarded or bypassed ports. `apply: true` restarts PassWall2 once after readback. |
+
+### PassWall2 forwarding ports
+
+Use `passwall2_forwarding_set` with an explicit profile and a `fields` object containing any of
+`tcp_no_redir_ports`, `udp_no_redir_ports`, `tcp_redir_ports`, or `udp_redir_ports`.
+Each supplied field replaces that list, so retain any existing ports that should remain in it.
+Preview without a token and show the returned before/after values and restart impact. Both calls
+require effective readwrite. Submit the same fields and `apply` value with the one-use
+`confirmation_token` after approval. A list without changes produces no write or restart.
+
+The CLI equivalent is `openwrt passwall2 forwarding set`. Use `--dry-run` to preview and
+`--apply` to restart once after verifying the saved values. Use `--help` for the four port flags.
 | `backup_create` | Writes under `/tmp` on the router |
 | `user_key_add` | Installs a public key; does not add users |
+
+### LAN DHCPv4 mode
+
+1. Check the current mode and configured reservations. Use `openwrt -f json network dhcp` for a read-only view and `network_static_leases` for configured MAC bindings. `static-only` enables DHCPv4 for static entries without a dynamic pool. If dnsmasq imports `/etc/ethers`, those entries count too. `off` disables LAN DHCPv4 and preserves reservations. Windows clients with manually configured addresses keep them. Check for address conflicts with static clients and for another DHCP server on the same LAN before enabling.
+2. Call `network_set_dhcp_mode` with `profile` and `mode`, omitting `confirmation_token`. The MCP requires effective `readwrite` even for the preview. `action: confirmation_required` means it has not connected to or changed the router. Show the exact profile and mode, the brief DNS interruption risk, and any impact on DHCP clients. Wait for explicit user confirmation after showing the preview.
+3. Send the same `profile` and `mode` plus the returned `confirmation_token`. The token expires after five minutes and can be used once. If the target changes or the token is rejected, start again with a fresh preview. If the apply status is uncertain, read the live configuration before trying again. Verify the final mode, then verify a test client's lease and connectivity when requested.
 
 ## Never MCP
 

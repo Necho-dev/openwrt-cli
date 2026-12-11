@@ -17,7 +17,7 @@ from openwrt_cli.services.backup import BackupService
 from openwrt_cli.services.doctor import DoctorService
 from openwrt_cli.services.firewall import FirewallService
 from openwrt_cli.services.monitor import MonitorService
-from openwrt_cli.services.network import NetworkService
+from openwrt_cli.services.network import DHCPMode, NetworkService
 from openwrt_cli.services.passwall2 import PassWall2Service
 from openwrt_cli.services.qos import QoSService
 from openwrt_cli.services.result import CommandResult
@@ -109,26 +109,7 @@ def logs_read(
 
 
 def network_overview(device: DeviceClient) -> CommandResult:
-    net = NetworkService(device)
-    parts: list[CommandResult] = []
-    for fn in (net.interfaces, net.routes, net.dns, net.lan_show):
-        try:
-            parts.append(fn())
-        except (DeviceCommandError, CapabilityError) as e:
-            parts.append(CommandResult.fail(str(e), transport=device.transport))
-    data: dict[str, Any] = {}
-    warnings: list[str] = []
-    degraded = False
-    for result, key in zip(parts, ("interfaces", "routes", "dns", "lan"), strict=True):
-        warnings.extend(result.warnings or [])
-        if not result.ok:
-            data[key] = {"ok": False, "message": result.message}
-            degraded = True
-            continue
-        blob = result.data if isinstance(result.data, dict) else {"data": result.data}
-        data[key] = blob
-        degraded = degraded or result.degraded
-    return CommandResult.ok_data(data, transport=device.transport, kind="network_overview", warnings=warnings, degraded=degraded)
+    return NetworkService(device).overview()
 
 
 def network_neighbors(device: DeviceClient, *, ip: str | None = None, mac: str | None = None) -> CommandResult:
@@ -204,6 +185,41 @@ def passwall2_acl(device: DeviceClient) -> CommandResult:
 
 def passwall2_acl_show(device: DeviceClient, acl_id: str) -> CommandResult:
     return PassWall2Service(device).acl_show(acl_id)
+
+
+def passwall2_acl_log(
+    device: DeviceClient,
+    acl_id: str,
+    *,
+    tail: int = 80,
+    since: str | None = None,
+    until: str | None = None,
+    grep: str | None = None,
+) -> CommandResult:
+    try:
+        since_dt = _dt("since", since)
+        until_dt = _dt("until", until)
+    except ValueError as e:
+        return CommandResult.fail(t("err.time_parse", label="time", error=e), data={"error": "time_parse"})
+    return PassWall2Service(device).acl_log(
+        acl_id,
+        tail=max(1, min(int(tail or 80), 500)),
+        since=since_dt,
+        until=until_dt,
+        grep=grep,
+    )
+
+
+def passwall2_acl_stats(device: DeviceClient, *, top: int = 5) -> CommandResult:
+    return PassWall2Service(device).acl_stats(top=top)
+
+
+def passwall2_rules(device: DeviceClient) -> CommandResult:
+    return PassWall2Service(device).rules()
+
+
+def passwall2_rule_show(device: DeviceClient, rule_id: str) -> CommandResult:
+    return PassWall2Service(device).rule_show(rule_id)
 
 
 def passwall2_logs(
@@ -299,6 +315,10 @@ def network_static_leases(device: DeviceClient) -> CommandResult:
     return NetworkService(device).static_leases()
 
 
+def network_set_dhcp_mode(device: DeviceClient, mode: DHCPMode) -> CommandResult:
+    return NetworkService(device).set_dhcp_mode(mode)
+
+
 def network_set_static_lease(device: DeviceClient, mac: str, ip: str, hostname: str) -> CommandResult:
     return NetworkService(device).set_static_lease(mac, ip, hostname)
 
@@ -380,6 +400,85 @@ def passwall2_acl_source_add(device: DeviceClient, acl_id: str, sources: list[st
 
 def passwall2_acl_source_remove(device: DeviceClient, acl_id: str, sources: list[str] | str, *, apply: bool = False) -> CommandResult:
     return PassWall2Service(device).acl_source_remove(acl_id, sources, apply=apply)
+
+
+def passwall2_rule_add(
+    device: DeviceClient,
+    *,
+    fields: dict[str, Any] | None = None,
+    name: str | None = None,
+    apply: bool = False,
+) -> CommandResult:
+    return PassWall2Service(device).rule_add(fields, name=name, apply=apply)
+
+
+def passwall2_rule_set(
+    device: DeviceClient,
+    rule_id: str,
+    *,
+    fields: dict[str, Any] | None = None,
+    unset: list[str] | None = None,
+    apply: bool = False,
+) -> CommandResult:
+    return PassWall2Service(device).rule_set(rule_id, fields, apply=apply, unset=unset or ())
+
+
+def passwall2_rule_delete(device: DeviceClient, rule_id: str, *, apply: bool = False, force: bool = False) -> CommandResult:
+    return PassWall2Service(device).rule_delete(rule_id, apply=apply, force=force)
+
+
+def passwall2_rule_domain_add(device: DeviceClient, rule_id: str, domains: list[str] | str, *, apply: bool = False) -> CommandResult:
+    return PassWall2Service(device).rule_domain_add(rule_id, domains, apply=apply)
+
+
+def passwall2_rule_domain_remove(device: DeviceClient, rule_id: str, domains: list[str] | str, *, apply: bool = False) -> CommandResult:
+    return PassWall2Service(device).rule_domain_remove(rule_id, domains, apply=apply)
+
+
+def passwall2_shunt_create(
+    device: DeviceClient,
+    *,
+    remarks: str,
+    default_node: str,
+    rules: dict[str, str] | None = None,
+    type_name: str = "sing-box",
+    group: str | None = None,
+    dry_run: bool = False,
+    apply: bool = False,
+) -> CommandResult:
+    return PassWall2Service(device).shunt_create(
+        remarks=remarks,
+        default_node=default_node,
+        rules=rules,
+        type_name=type_name,
+        group=group,
+        dry_run=dry_run,
+        apply=apply,
+    )
+
+
+def passwall2_shunt_set(
+    device: DeviceClient,
+    node_id: str,
+    *,
+    remarks: str | None = None,
+    default_node: str | None = None,
+    rules: dict[str, str] | None = None,
+    unset_rules: list[str] | None = None,
+    group: str | None = None,
+    dry_run: bool = False,
+    apply: bool = False,
+) -> CommandResult:
+    return PassWall2Service(device).shunt_set(
+        node_id,
+        remarks=remarks,
+        default_node=default_node,
+        rules=rules,
+        unset_rules=unset_rules or (),
+        group=group,
+        dry_run=dry_run,
+        apply=apply,
+    )
 
 
 def backup_create(device: DeviceClient, output: str | None = None) -> CommandResult:

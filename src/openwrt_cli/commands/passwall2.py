@@ -12,9 +12,13 @@ from openwrt_cli.ui.confirm import require_confirm
 
 pw2_app = typer.Typer(help=_("help.passwall2"), no_args_is_help=True)
 node_app = typer.Typer(help=_("help.pw2.node"), no_args_is_help=True)
+rule_app = typer.Typer(help=_("help.pw2.rule"), no_args_is_help=True)
+rule_domain_app = typer.Typer(help=_("help.pw2.rule.domain"), no_args_is_help=True)
+shunt_app = typer.Typer(help=_("help.pw2.shunt"), no_args_is_help=True)
 components_app = typer.Typer(help=_("help.pw2.components"), invoke_without_command=True)
 acl_app = typer.Typer(help=_("help.pw2.acl"), invoke_without_command=True)
 acl_source_app = typer.Typer(help=_("help.pw2.acl.source"), no_args_is_help=True)
+forwarding_app = typer.Typer(help="Manage global TCP/UDP forwarding ports", no_args_is_help=True)
 
 
 def _svc(ctx, format, yes):
@@ -244,6 +248,254 @@ def pw2_rules(ctx: typer.Context, format: FormatOpt = None, yes: YesOpt = False)
     run_service(_svc(ctx, format, yes), lambda d: PassWall2Service(d).rules())
 
 
+@rule_app.command("list", help=_("help.pw2.rule.list"))
+def pw2_rule_list(ctx: typer.Context, format: FormatOpt = None, yes: YesOpt = False):
+    run_service(_svc(ctx, format, yes), lambda d: PassWall2Service(d).rules())
+
+
+@rule_app.command("show", help=_("help.pw2.rule.show"))
+def pw2_rule_show(ctx: typer.Context, rule_id: str, format: FormatOpt = None, yes: YesOpt = False):
+    run_service(_svc(ctx, format, yes), lambda d: PassWall2Service(d).rule_show(rule_id))
+
+
+def _rule_draft(
+    *,
+    remarks: str | None = None,
+    network: str | None = None,
+    domains: list[str] | None = None,
+    ips: list[str] | None = None,
+    extra: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    draft: dict[str, Any] = dict(extra or {})
+    if remarks is not None:
+        draft["remarks"] = remarks
+    if network is not None:
+        draft["network"] = network
+    if domains is not None:
+        draft["domain_list"] = domains
+    if ips is not None:
+        draft["ip_list"] = ips
+    return draft
+
+
+@rule_app.command("add", help=_("help.pw2.rule.add"))
+def pw2_rule_add(
+    ctx: typer.Context,
+    rule_id: str | None = typer.Option(None, "--id", "--name", help=_("help.pw2.rule.id")),
+    remarks: str | None = typer.Option(None, "--remarks", help=_("help.pw2.rule.remarks")),
+    network: str | None = typer.Option(None, "--network", help=_("help.pw2.rule.network")),
+    domains: list[str] | None = typer.Option(None, "--domain", help=_("help.pw2.rule.domains")),
+    ips: list[str] | None = typer.Option(None, "--ip", help=_("help.pw2.rule.ips")),
+    extra: list[str] | None = typer.Option(None, "--set", help=_("help.pw2.rule.option")),
+    apply: bool = typer.Option(False, "--apply", help=_("help.pw2.rule.apply")),
+    raw: bool = typer.Option(False, "--raw", help=_("help.pw2.rule.raw")),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    app = _svc(ctx, format, yes)
+    draft = _rule_draft(
+        remarks=remarks,
+        network=network,
+        domains=domains,
+        ips=ips,
+        extra=_parse_set_pairs(extra),
+    )
+    if not rule_id and not draft.get("remarks"):
+        raise typer.BadParameter(t("err.pw2_rule_need_fields"))
+    require_confirm(app.yes, t("confirm.pw2_rule_add"), fmt=app.format)
+    if apply:
+        require_confirm(app.yes, t("confirm.pw2_apply"), fmt=app.format)
+    run_service(app, lambda d: PassWall2Service(d).rule_add(draft, name=rule_id, apply=apply, raw=raw))
+
+
+@rule_app.command("set", help=_("help.pw2.rule.set"))
+def pw2_rule_set(
+    ctx: typer.Context,
+    rule_id: str,
+    remarks: str | None = typer.Option(None, "--remarks", help=_("help.pw2.rule.remarks")),
+    network: str | None = typer.Option(None, "--network", help=_("help.pw2.rule.network")),
+    domains: list[str] | None = typer.Option(None, "--domain", help=_("help.pw2.rule.domains")),
+    ips: list[str] | None = typer.Option(None, "--ip", help=_("help.pw2.rule.ips")),
+    extra: list[str] | None = typer.Option(None, "--set", help=_("help.pw2.rule.option")),
+    unset: list[str] | None = typer.Option(None, "--unset", help=_("help.pw2.rule.unset")),
+    apply: bool = typer.Option(False, "--apply", help=_("help.pw2.rule.apply")),
+    raw: bool = typer.Option(False, "--raw", help=_("help.pw2.rule.raw")),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    app = _svc(ctx, format, yes)
+    patch = _rule_draft(
+        remarks=remarks,
+        network=network,
+        domains=domains,
+        ips=ips,
+        extra=_parse_set_pairs(extra),
+    )
+    if not patch and not unset:
+        raise typer.BadParameter(t("err.pw2_rule_need_patch"))
+    require_confirm(app.yes, t("confirm.pw2_rule_set", id=rule_id), fmt=app.format)
+    if apply:
+        require_confirm(app.yes, t("confirm.pw2_apply"), fmt=app.format)
+    run_service(
+        app,
+        lambda d: PassWall2Service(d).rule_set(rule_id, patch, apply=apply, unset=tuple(unset or ()), raw=raw),
+    )
+
+
+@rule_app.command("delete", help=_("help.pw2.rule.delete"))
+def pw2_rule_delete(
+    ctx: typer.Context,
+    rule_id: str,
+    force: bool = typer.Option(False, "--force", help=_("help.pw2.rule.force")),
+    apply: bool = typer.Option(False, "--apply", help=_("help.pw2.rule.apply")),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    app = _svc(ctx, format, yes)
+    require_confirm(app.yes, t("confirm.pw2_rule_delete", id=rule_id), fmt=app.format)
+    if apply:
+        require_confirm(app.yes, t("confirm.pw2_apply"), fmt=app.format)
+    run_service(app, lambda d: PassWall2Service(d).rule_delete(rule_id, apply=apply, force=force))
+
+
+@rule_domain_app.command("add", help=_("help.pw2.rule.domain.add"))
+def pw2_rule_domain_add(
+    ctx: typer.Context,
+    rule_id: str,
+    domains: list[str] = typer.Argument(..., help=_("help.pw2.rule.domains")),
+    apply: bool = typer.Option(False, "--apply", help=_("help.pw2.rule.apply")),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    app = _svc(ctx, format, yes)
+    require_confirm(app.yes, t("confirm.pw2_rule_domain_add", id=rule_id), fmt=app.format)
+    if apply:
+        require_confirm(app.yes, t("confirm.pw2_apply"), fmt=app.format)
+    run_service(app, lambda d: PassWall2Service(d).rule_domain_add(rule_id, domains, apply=apply))
+
+
+@rule_domain_app.command("remove", help=_("help.pw2.rule.domain.remove"))
+def pw2_rule_domain_remove(
+    ctx: typer.Context,
+    rule_id: str,
+    domains: list[str] = typer.Argument(..., help=_("help.pw2.rule.domains")),
+    apply: bool = typer.Option(False, "--apply", help=_("help.pw2.rule.apply")),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    app = _svc(ctx, format, yes)
+    require_confirm(app.yes, t("confirm.pw2_rule_domain_remove", id=rule_id), fmt=app.format)
+    if apply:
+        require_confirm(app.yes, t("confirm.pw2_apply"), fmt=app.format)
+    run_service(app, lambda d: PassWall2Service(d).rule_domain_remove(rule_id, domains, apply=apply))
+
+
+@shunt_app.command("create", help=_("help.pw2.shunt.create"))
+def pw2_shunt_create(
+    ctx: typer.Context,
+    remarks: str = typer.Option(..., "--remarks", help=_("help.pw2.node.remarks")),
+    default_node: str = typer.Option(..., "--default-node", help=_("help.pw2.shunt.default_node")),
+    rules: list[str] | None = typer.Option(None, "--rule", help=_("help.pw2.shunt.rule")),
+    type_name: str = typer.Option("sing-box", "--type", help=_("help.pw2.shunt.type")),
+    group: str | None = typer.Option(None, "--group", help=_("help.pw2.node.group")),
+    dry_run: bool = typer.Option(False, "--dry-run", help=_("help.pw2.shunt.dry_run")),
+    apply: bool = typer.Option(False, "--apply", help=_("help.pw2.node.apply")),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    app = _svc(ctx, format, yes)
+    parsed_rules = _parse_set_pairs(rules)
+    if not dry_run:
+        require_confirm(app.yes, t("confirm.pw2_shunt_create", remarks=remarks), fmt=app.format)
+        if apply:
+            require_confirm(app.yes, t("confirm.pw2_apply"), fmt=app.format)
+    run_service(
+        app,
+        lambda d: PassWall2Service(d).shunt_create(
+            remarks=remarks,
+            default_node=default_node,
+            rules=parsed_rules,
+            type_name=type_name,
+            group=group,
+            dry_run=dry_run,
+            apply=apply,
+        ),
+    )
+
+
+@shunt_app.command("set", help=_("help.pw2.shunt.set"))
+def pw2_shunt_set(
+    ctx: typer.Context,
+    node_id: str,
+    remarks: str | None = typer.Option(None, "--remarks", help=_("help.pw2.node.remarks")),
+    default_node: str | None = typer.Option(None, "--default-node", help=_("help.pw2.shunt.default_node")),
+    rules: list[str] | None = typer.Option(None, "--rule", help=_("help.pw2.shunt.rule")),
+    unset_rules: list[str] | None = typer.Option(None, "--unset-rule", help=_("help.pw2.shunt.unset_rule")),
+    group: str | None = typer.Option(None, "--group", help=_("help.pw2.node.group")),
+    dry_run: bool = typer.Option(False, "--dry-run", help=_("help.pw2.shunt.dry_run")),
+    apply: bool = typer.Option(False, "--apply", help=_("help.pw2.node.apply")),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    app = _svc(ctx, format, yes)
+    parsed_rules = _parse_set_pairs(rules)
+    if not any([remarks is not None, default_node is not None, parsed_rules, unset_rules, group is not None]):
+        raise typer.BadParameter(t("err.pw2_node_need_patch"))
+    if not dry_run:
+        require_confirm(app.yes, t("confirm.pw2_shunt_set", id=node_id), fmt=app.format)
+        if apply:
+            require_confirm(app.yes, t("confirm.pw2_apply"), fmt=app.format)
+    run_service(
+        app,
+        lambda d: PassWall2Service(d).shunt_set(
+            node_id,
+            remarks=remarks,
+            default_node=default_node,
+            rules=parsed_rules,
+            unset_rules=tuple(unset_rules or ()),
+            group=group,
+            dry_run=dry_run,
+            apply=apply,
+        ),
+    )
+
+
+@forwarding_app.command("set")
+def pw2_forwarding_set(
+    ctx: typer.Context,
+    tcp_no_redir_ports: str | None = typer.Option(None, "--tcp-no-redir-ports"),
+    udp_no_redir_ports: str | None = typer.Option(None, "--udp-no-redir-ports"),
+    tcp_redir_ports: str | None = typer.Option(None, "--tcp-redir-ports"),
+    udp_redir_ports: str | None = typer.Option(None, "--udp-redir-ports"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without writing or restarting"),
+    apply: bool = typer.Option(False, "--apply", help="Restart PassWall2 once after verified changes"),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    """Preview or change global forwarded/bypassed port lists."""
+    app = _svc(ctx, format, yes)
+    fields = {
+        key: value for key, value in {
+            "tcp_no_redir_ports": tcp_no_redir_ports, "udp_no_redir_ports": udp_no_redir_ports,
+            "tcp_redir_ports": tcp_redir_ports, "udp_redir_ports": udp_redir_ports,
+        }.items() if value is not None
+    }
+
+    def change(device):
+        service = PassWall2Service(device)
+        preview = service.forwarding_set(fields, apply=apply)
+        if not preview.ok or dry_run or not preview.data["changed"]:
+            return preview
+        before, after = preview.data["before"], preview.data["after"]
+        changes = ", ".join(f"{key}: {before[key]!r} → {value!r}" for key, value in after.items()
+                            if before[key] != value)
+        action = "Save and restart PassWall2 once" if apply else "Save PassWall2 forwarding ports"
+        require_confirm(app.yes, f"{action} on {device.host}? {changes}", fmt=app.format)
+        return service.forwarding_set(fields, apply=apply, expected=(preview.data["section"], before))
+
+    run_service(app, change)
+
+
 @components_app.callback(invoke_without_command=True)
 def pw2_components(
     ctx: typer.Context,
@@ -450,6 +702,7 @@ def pw2_acl_log(
     tail: int = typer.Option(80, "--tail", help=_("help.pw2.logs.tail")),
     since: str | None = typer.Option(None, "--since", help=_("help.since")),
     until: str | None = typer.Option(None, "--until", help=_("help.until")),
+    grep: str | None = typer.Option(None, "--grep", help=_("help.pw2.acl.log_grep")),
     format: FormatOpt = None,
     yes: YesOpt = False,
 ):
@@ -458,8 +711,20 @@ def pw2_acl_log(
     since_dt, until_dt = parse_time_window(since, until)
     run_service(
         _svc(ctx, format, yes),
-        lambda d: PassWall2Service(d).acl_log(acl_id, tail=tail, since=since_dt, until=until_dt),
+        lambda d: PassWall2Service(d).acl_log(acl_id, tail=tail, since=since_dt, until=until_dt, grep=grep),
     )
+
+
+@acl_app.command("stats", help=_("help.pw2.acl.stats"))
+def pw2_acl_stats(
+    ctx: typer.Context,
+    top: int = typer.Option(5, "--top", help=_("help.pw2.acl.stats_top")),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    if top < 1:
+        raise typer.BadParameter(t("err.pw2_acl_stats_top"))
+    run_service(_svc(ctx, format, yes), lambda d: PassWall2Service(d).acl_stats(top=top))
 
 
 @pw2_app.command("logs", help=_("help.pw2.logs"))
@@ -477,7 +742,11 @@ def pw2_logs(
     run_service(_svc(ctx, format, yes), lambda d: PassWall2Service(d).logs(tail=tail, since=since_dt, until=until_dt))
 
 
+rule_app.add_typer(rule_domain_app, name="domain")
 acl_app.add_typer(acl_source_app, name="source")
 pw2_app.add_typer(node_app, name="node")
+pw2_app.add_typer(rule_app, name="rule")
+pw2_app.add_typer(shunt_app, name="shunt")
 pw2_app.add_typer(components_app, name="components")
 pw2_app.add_typer(acl_app, name="acl")
+pw2_app.add_typer(forwarding_app, name="forwarding")

@@ -10,6 +10,21 @@ GitHub Release 正文使用英文，并附上本节的链接。
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-10
+
+### 新增
+
+- 新增 PassWall2 分流规则（`shunt_rules`）全链路管理：CLI 支持 `openwrt passwall2 rule list|show|add|set|delete` 与 `rule domain add|remove`，MCP 暴露 `passwall2_rules`、`passwall2_rule_show`、`passwall2_rule_add|set|delete`、`passwall2_rule_domain_add|remove`，TUI 在分流规则页支持 `a`/`e`/`Del` 增删改弹窗与引用保护。
+- 新增 PassWall2 `_shunt` 分流节点专用编排：CLI 支持 `openwrt passwall2 shunt create|set`（校验规则与目标节点存在性并支持 `--dry-run` 预览），MCP 暴露 `passwall2_shunt_create`、`passwall2_shunt_set`，TUI 节点页支持 `s` 新建分流节点与 `e` 编辑已有 `_shunt` 节点。
+- 新增按 PassWall2 ACL 聚合 Bandix 流量统计：CLI 支持 `openwrt passwall2 acl stats`，MCP 暴露 `passwall2_acl_stats`，TUI ACL 详情页同步展示在线设备数、连接数、累计/实时速率与 Top 占用设备。
+- `openwrt passwall2 acl log` 新增 `--grep` 关键字过滤（不区分大小写，先过滤再截断），并在 MCP 补齐 `passwall2_acl_log`。
+- CLI 新增全局 `--profile` 选项，并补齐 `openwrt network overview` 与 `openwrt sample query` 子命令以对齐 MCP 能力。
+- 新增 `openwrt network set-dhcp-mode` / MCP `network_set_dhcp_mode` 与 `openwrt passwall2 forwarding set` / MCP `passwall2_forwarding_set`，支持预览与两步确认流程。
+
+### 优化
+
+- 表格刷新时保持 TUI 视口滚动位置稳定。
+
 ## [1.4.0] - 2026-11-21
 
 ### 新增

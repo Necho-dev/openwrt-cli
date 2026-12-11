@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,35 @@ from openwrt_cli.services.result import CommandResult
 
 _META = {".type", ".name", ".index", ".anonymous", ".data"}
 _LIST_TYPES = {"nodes", "subscribe_list", "acl_rule"}
+FORWARDING_PORT_FIELDS = (
+    "tcp_no_redir_ports", "udp_no_redir_ports", "tcp_redir_ports", "udp_redir_ports",
+)
+SHUNT_RULE_NETWORKS = ("tcp,udp", "tcp", "udp")
+SHUNT_RULE_KEYS = frozenset({
+    "remarks", "network", "source", "sourcePort", "port",
+    "domain_list", "ip_list", "protocol", "inbound",
+})
+SHUNT_SPECIAL_TARGETS = frozenset({"_direct", "_blackhole", "_default"})
+SHUNT_NODE_TYPES = ("sing-box", "Xray")
+_UCI_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _forwarding_ports(value: str) -> str:
+    if not isinstance(value, str) or len(value) > 512:
+        raise ValueError("Expected a comma-separated port list of at most 512 characters")
+    if not value.strip():
+        return ""
+    ports = []
+    for item in value.split(","):
+        match = re.fullmatch(r"([0-9]{1,5})(?:\s*[:-]\s*([0-9]{1,5}))?", item.strip())
+        if match is None:
+            raise ValueError(f"Invalid port or range: {item!r}")
+        first = int(match[1])
+        last = int(match[2]) if match[2] else first
+        if not 1 <= first <= last <= 65535:
+            raise ValueError(f"Port range must be within 1–65535: {item!r}")
+        ports.append(str(first) if first == last else f"{first}:{last}")
+    return ",".join(dict.fromkeys(ports))
 # LuCI app_update order: PassWall2, then com.lua (plus Hysteria still on 26.7.x pages).
 _KNOWN_COMS = (
     ("passwall2", ()),
@@ -529,13 +559,91 @@ def parse_pw2_log_entry(line: str) -> dict[str, Any]:
     return entry
 
 
+def parse_rule_lines(value: Any) -> list[str]:
+    """Normalize newline-separated or list-valued shunt rule entries (domains/IPs)."""
+    if value in (None, ""):
+        return []
+    raw_items = value if isinstance(value, list) else [value]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        text = str(item or "").replace("\r\n", "\n").replace("\r", "\n")
+        for line in text.split("\n"):
+            cleaned = line.strip()
+            if not cleaned or cleaned in seen:
+                continue
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def rule_references(values: dict[str, dict[str, Any]], rule_id: str) -> list[str]:
+    """Return `_shunt` nodes that reference `rule_id`."""
+    refs: list[str] = []
+    for name, sec in values.items():
+        if not isinstance(sec, dict) or sec.get(".type") != "nodes":
+            continue
+        opts = _options(sec)
+        if _as_text(opts.get("protocol")) != "_shunt":
+            continue
+        val = _as_text(opts.get(rule_id)).strip()
+        if val and val != "nil":
+            refs.append(f"{name}.{rule_id}")
+    return refs
+
+
+def _norm_mac_addr(value: str | None) -> str:
+    text = (value or "").strip().lower().replace("-", ":")
+    if re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", text):
+        return text
+    return ""
+
+
+def match_acl_source(source: str, *, ip: str, mac: str) -> bool:
+    """Return True if a LAN device (ip/mac) matches a PassWall2 ACL source token."""
+    token = (source or "").strip()
+    if not token or token.startswith("!"):
+        return False
+    token_mac = _norm_mac_addr(token)
+    if token_mac:
+        return bool(mac) and _norm_mac_addr(mac) == token_mac
+    if not ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip.strip())
+    except ValueError:
+        return False
+    if "/" in token:
+        try:
+            return addr in ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            return False
+    if "-" in token:
+        start_s, end_s = token.split("-", 1)
+        try:
+            start = ipaddress.ip_address(start_s.strip())
+            end = ipaddress.ip_address(end_s.strip())
+        except ValueError:
+            return False
+        if start.version != addr.version or end.version != addr.version:
+            return False
+        lo, hi = (start, end) if int(start) <= int(end) else (end, start)
+        return int(lo) <= int(addr) <= int(hi)
+    try:
+        return addr == ipaddress.ip_address(token)
+    except ValueError:
+        return False
+
+
 def filter_pw2_log_entries(
     entries: list[dict[str, Any]],
     *,
     tail: int | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    grep: str | None = None,
 ) -> list[dict[str, Any]]:
+    needle = (grep or "").strip().lower()
     out: list[dict[str, Any]] = []
     for entry in entries:
         dt = _pw2_entry_datetime(entry)
@@ -544,6 +652,8 @@ def filter_pw2_log_entries(
                 continue
             if until is not None and dt > until:
                 continue
+        if needle and needle not in str(entry.get("msg") or "").lower():
+            continue
         out.append(entry)
     if tail is not None and tail > 0:
         out = out[-tail:]
@@ -1106,6 +1216,609 @@ class PassWall2Service:
             return values
         return self._ok(parse_rules(values), "pw2_rules")
 
+    def _rule_section(self, values: dict[str, dict[str, Any]], rule_id: str) -> dict[str, Any] | CommandResult:
+        sec = values.get(rule_id)
+        if not isinstance(sec, dict) or sec.get(".type") != "shunt_rules":
+            return CommandResult.fail(
+                t("err.pw2_no_rule", id=rule_id),
+                transport=self.device.transport,
+                data={"error": "pw2_no_rule", "id": rule_id},
+            )
+        return sec
+
+    def _rule_payload(self, rule_id: str, values: dict[str, dict[str, Any]], *, applied: bool) -> dict[str, Any]:
+        row = next((r for r in parse_shunt_rules(values) if r["id"] == rule_id), None)
+        return {
+            "id": rule_id,
+            "remarks": (row or {}).get("remarks") or rule_id,
+            "network": (row or {}).get("network") or "",
+            "domain_count": (row or {}).get("domain_count", 0),
+            "ip_count": (row or {}).get("ip_count", 0),
+            "applied": applied,
+        }
+
+    def _normalize_rule_fields(
+        self,
+        fields: dict[str, Any],
+        *,
+        partial: bool = False,
+        raw: bool = False,
+    ) -> tuple[bool, list[str], dict[str, Any], set[str]]:
+        errors: list[str] = []
+        normalized: dict[str, Any] = {}
+        clear: set[str] = set()
+        if not raw:
+            extra = [key for key in fields if key not in SHUNT_RULE_KEYS and not str(key).startswith(".")]
+            if extra:
+                errors.append(t("err.pw2_rule_unknown", keys=", ".join(sorted(extra))))
+        for key, value in fields.items():
+            if str(key).startswith(".") or value is None:
+                continue
+            if key in {"domain_list", "ip_list"}:
+                lines = parse_rule_lines(value)
+                if lines:
+                    normalized[key] = "\n".join(lines)
+                else:
+                    clear.add(key)
+                continue
+            text = _as_text(value).strip()
+            if key == "network" and text:
+                low = text.lower().replace(" ", "")
+                if low not in SHUNT_RULE_NETWORKS:
+                    errors.append(t("err.pw2_rule_network", value=text))
+                    continue
+                normalized[key] = low
+                continue
+            if not text:
+                if key == "remarks":
+                    errors.append(t("err.pw2_rule_required", field="remarks"))
+                else:
+                    clear.add(key)
+                continue
+            normalized[key] = text
+        if not partial:
+            if not normalized.get("remarks"):
+                errors.append(t("err.pw2_rule_required", field="remarks"))
+            if "network" not in normalized:
+                normalized["network"] = "tcp,udp"
+        return not errors, errors, normalized, clear
+
+    def rule_show(self, rule_id: str) -> CommandResult:
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        row = next((r for r in parse_shunt_rules(values) if r["id"] == rule_id), None)
+        if not row:
+            return CommandResult.fail(
+                t("err.pw2_no_rule", id=rule_id),
+                transport=self.device.transport,
+                data={"error": "pw2_no_rule", "id": rule_id},
+            )
+        return self._ok({"rule": row}, "pw2_rule")
+
+    def rule_add(
+        self,
+        fields: dict[str, Any] | None = None,
+        *,
+        name: str | None = None,
+        apply: bool = False,
+        raw: bool = False,
+    ) -> CommandResult:
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        sec_name = (name or "").strip() or None
+        if sec_name is not None:
+            if not _UCI_IDENT_RE.fullmatch(sec_name):
+                return CommandResult.fail(
+                    t("err.pw2_rule_id", id=sec_name),
+                    transport=self.device.transport,
+                    data={"error": "pw2_rule_id", "id": sec_name},
+                )
+            if sec_name in values:
+                return CommandResult.fail(
+                    t("err.pw2_rule_exists", id=sec_name),
+                    transport=self.device.transport,
+                    data={"error": "pw2_rule_exists", "id": sec_name},
+                )
+        draft = dict(fields or {})
+        if sec_name and not draft.get("remarks"):
+            draft["remarks"] = sec_name
+        ok, errors, normalized, _ = self._normalize_rule_fields(draft, partial=False, raw=raw)
+        if not ok:
+            return CommandResult.fail(
+                t("err.pw2_rule_invalid", error="; ".join(errors)),
+                transport=self.device.transport,
+                data={"error": "pw2_rule_invalid", "errors": errors},
+            )
+        try:
+            with self._uci_batch():
+                rule_id = self.device.uci.add("passwall2", "shunt_rules", values=normalized, name=sec_name)
+                self.device.uci.commit("passwall2")
+        except DeviceCommandError as e:
+            return self._write_error(e)
+        fresh = self._values()
+        return self._finish_write(
+            self._rule_payload(rule_id, fresh, applied=False),
+            kind="pw2_rule",
+            apply=apply,
+            saved=t("msg.pw2_rule_saved"),
+            committed=t("msg.pw2_rule_committed"),
+        )
+
+    def rule_set(
+        self,
+        rule_id: str,
+        patch: dict[str, Any] | None = None,
+        *,
+        apply: bool = False,
+        unset: tuple[str, ...] | list[str] = (),
+        raw: bool = False,
+    ) -> CommandResult:
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        sec = self._rule_section(values, rule_id)
+        if isinstance(sec, CommandResult):
+            return sec
+        ok, errors, normalized, auto_clear = self._normalize_rule_fields(dict(patch or {}), partial=True, raw=raw)
+        if not ok:
+            return CommandResult.fail(
+                t("err.pw2_rule_invalid", error="; ".join(errors)),
+                transport=self.device.transport,
+                data={"error": "pw2_rule_invalid", "errors": errors},
+            )
+        clear = auto_clear | {key for key in unset if key}
+        if not normalized and not clear:
+            return CommandResult.fail(
+                t("err.pw2_rule_need_patch"),
+                transport=self.device.transport,
+                data={"error": "pw2_rule_need_patch"},
+            )
+        try:
+            with self._uci_batch():
+                if normalized:
+                    self.device.uci.set_values("passwall2", rule_id, normalized)
+                if clear:
+                    self.device.uci.delete("passwall2", rule_id, options=sorted(clear))
+                self.device.uci.commit("passwall2")
+        except DeviceCommandError as e:
+            return self._write_error(e)
+        fresh = self._values()
+        mismatch = self._option_mismatch(_options(fresh.get(rule_id) or {}), normalized, clear)
+        if mismatch:
+            return CommandResult.fail(
+                t("err.pw2_write_not_persisted", keys=", ".join(mismatch)),
+                transport=self.device.transport,
+                data={"error": "pw2_write_not_persisted", "id": rule_id, "keys": mismatch},
+            )
+        return self._finish_write(
+            self._rule_payload(rule_id, fresh, applied=False),
+            kind="pw2_rule",
+            apply=apply,
+            saved=t("msg.pw2_rule_saved"),
+            committed=t("msg.pw2_rule_committed"),
+        )
+
+    def rule_delete(self, rule_id: str, *, apply: bool = False, force: bool = False) -> CommandResult:
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        sec = self._rule_section(values, rule_id)
+        if isinstance(sec, CommandResult):
+            return sec
+        refs = rule_references(values, rule_id)
+        if refs and not force:
+            return CommandResult.fail(
+                t("err.pw2_rule_in_use", id=rule_id, refs=", ".join(refs)),
+                transport=self.device.transport,
+                data={"error": "pw2_rule_in_use", "id": rule_id, "refs": refs},
+            )
+        remarks = _as_text(sec.get("remarks")) or rule_id
+        try:
+            with self._uci_batch():
+                if refs and force:
+                    for ref in refs:
+                        section, option = ref.split(".", 1)
+                        self.device.uci.delete("passwall2", section, option=option)
+                self.device.uci.delete("passwall2", rule_id)
+                self.device.uci.commit("passwall2")
+        except DeviceCommandError as e:
+            return self._write_error(e)
+        return self._finish_write(
+            {"id": rule_id, "remarks": remarks, "deleted": True, "applied": False, "refs": refs},
+            kind="pw2_rule",
+            apply=apply,
+            saved=t("msg.pw2_rule_deleted"),
+            committed=t("msg.pw2_rule_deleted"),
+        )
+
+    def rule_domain_add(self, rule_id: str, domains: Any, *, apply: bool = False) -> CommandResult:
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        sec = self._rule_section(values, rule_id)
+        if isinstance(sec, CommandResult):
+            return sec
+        current = parse_rule_lines(sec.get("domain_list"))
+        incoming = parse_rule_lines(domains)
+        if not incoming:
+            return CommandResult.fail(
+                t("err.pw2_rule_need_domains"),
+                transport=self.device.transport,
+                data={"error": "pw2_rule_need_domains"},
+            )
+        seen = set(current)
+        added: list[str] = []
+        new_list = list(current)
+        for item in incoming:
+            if item in seen:
+                continue
+            seen.add(item)
+            new_list.append(item)
+            added.append(item)
+        try:
+            with self._uci_batch():
+                self.device.uci.set_values("passwall2", rule_id, {"domain_list": "\n".join(new_list)})
+                self.device.uci.commit("passwall2")
+        except DeviceCommandError as e:
+            return self._write_error(e)
+        return self._finish_write(
+            {"id": rule_id, "domain_list": new_list, "added": added, "applied": False},
+            kind="pw2_rule_domain",
+            apply=apply,
+            saved=t("msg.pw2_rule_domain_updated"),
+            committed=t("msg.pw2_rule_domain_updated"),
+        )
+
+    def rule_domain_remove(self, rule_id: str, domains: Any, *, apply: bool = False) -> CommandResult:
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        sec = self._rule_section(values, rule_id)
+        if isinstance(sec, CommandResult):
+            return sec
+        current = parse_rule_lines(sec.get("domain_list"))
+        incoming = parse_rule_lines(domains)
+        if not incoming:
+            return CommandResult.fail(
+                t("err.pw2_rule_need_domains"),
+                transport=self.device.transport,
+                data={"error": "pw2_rule_need_domains"},
+            )
+        missing = [item for item in incoming if item not in current]
+        if missing:
+            return CommandResult.fail(
+                t("err.pw2_rule_domain_missing", items=", ".join(missing)),
+                transport=self.device.transport,
+                data={"error": "pw2_rule_domain_missing", "id": rule_id, "missing": missing},
+            )
+        drop = set(incoming)
+        new_list = [item for item in current if item not in drop]
+        removed = [item for item in incoming if item in current]
+        try:
+            with self._uci_batch():
+                if new_list:
+                    self.device.uci.set_values("passwall2", rule_id, {"domain_list": "\n".join(new_list)})
+                else:
+                    self.device.uci.delete("passwall2", rule_id, options=["domain_list"])
+                self.device.uci.commit("passwall2")
+        except DeviceCommandError as e:
+            return self._write_error(e)
+        return self._finish_write(
+            {"id": rule_id, "domain_list": new_list, "removed": removed, "applied": False},
+            kind="pw2_rule_domain",
+            apply=apply,
+            saved=t("msg.pw2_rule_domain_updated"),
+            committed=t("msg.pw2_rule_domain_updated"),
+        )
+
+    def _validate_shunt_target(
+        self,
+        values: dict[str, dict[str, Any]],
+        target: str,
+        *,
+        self_id: str | None = None,
+    ) -> str | None:
+        val = (target or "").strip()
+        if val in SHUNT_SPECIAL_TARGETS:
+            return None
+        if self_id and val == self_id:
+            return t("err.pw2_shunt_self", id=self_id)
+        sec = values.get(val)
+        if not isinstance(sec, dict) or sec.get(".type") != "nodes":
+            return t("err.pw2_no_node", id=val)
+        return None
+
+    def shunt_create(
+        self,
+        *,
+        remarks: str,
+        default_node: str,
+        rules: dict[str, str] | None = None,
+        type_name: str = "sing-box",
+        group: str | None = None,
+        dry_run: bool = False,
+        apply: bool = False,
+    ) -> CommandResult:
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        errors: list[str] = []
+        clean_remarks = (remarks or "").strip()
+        if not clean_remarks:
+            errors.append(t("err.pw2_node_required", field="remarks"))
+        chosen_type = (type_name or "sing-box").strip()
+        if chosen_type not in SHUNT_NODE_TYPES:
+            errors.append(t("err.pw2_shunt_type", value=chosen_type))
+        clean_default = (default_node or "").strip()
+        if not clean_default:
+            errors.append(t("err.pw2_node_required", field="default_node"))
+        else:
+            err = self._validate_shunt_target(values, clean_default)
+            if err:
+                errors.append(err)
+        valid_rules = {r["id"] for r in parse_shunt_rules(values)}
+        bound_rules: dict[str, str] = {}
+        for rule_id, target in (rules or {}).items():
+            rid = str(rule_id or "").strip()
+            tgt = str(target or "").strip()
+            if rid not in valid_rules:
+                errors.append(t("err.pw2_no_rule", id=rid))
+                continue
+            if not tgt or tgt == "nil":
+                continue
+            err = self._validate_shunt_target(values, tgt)
+            if err:
+                errors.append(f"{rid}: {err}")
+                continue
+            bound_rules[rid] = tgt
+        if errors:
+            return CommandResult.fail(
+                t("err.pw2_shunt_invalid", error="; ".join(errors)),
+                transport=self.device.transport,
+                data={"error": "pw2_shunt_invalid", "errors": errors},
+            )
+        uci_values: dict[str, Any] = {
+            "remarks": clean_remarks,
+            "type": chosen_type,
+            "protocol": "_shunt",
+            "default_node": clean_default,
+            **bound_rules,
+        }
+        if group and group.strip():
+            uci_values["group"] = group.strip()
+        if dry_run:
+            return self._ok({
+                "id": None,
+                "remarks": clean_remarks,
+                "type": chosen_type,
+                "protocol": "_shunt",
+                "default_node": clean_default,
+                "rules": bound_rules,
+                "before": {},
+                "after": uci_values,
+                "changed": True,
+                "dry_run": True,
+                "applied": False,
+            }, "pw2_shunt")
+        try:
+            with self._uci_batch():
+                node_id = self.device.uci.add("passwall2", "nodes", values=uci_values)
+                self.device.uci.commit("passwall2")
+        except DeviceCommandError as e:
+            return self._write_error(e)
+        return self._finish_write(
+            {
+                "id": node_id,
+                "remarks": clean_remarks,
+                "type": chosen_type,
+                "protocol": "_shunt",
+                "default_node": clean_default,
+                "rules": bound_rules,
+                "before": {},
+                "after": uci_values,
+                "changed": True,
+                "dry_run": False,
+                "applied": False,
+            },
+            kind="pw2_shunt",
+            apply=apply,
+            saved=t("msg.pw2_node_saved"),
+            committed=t("msg.pw2_node_committed"),
+        )
+
+    def shunt_set(
+        self,
+        node_id: str,
+        *,
+        remarks: str | None = None,
+        default_node: str | None = None,
+        rules: dict[str, str] | None = None,
+        unset_rules: tuple[str, ...] | list[str] = (),
+        group: str | None = None,
+        dry_run: bool = False,
+        apply: bool = False,
+    ) -> CommandResult:
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        sec = values.get(node_id)
+        if not isinstance(sec, dict) or sec.get(".type") != "nodes":
+            return CommandResult.fail(
+                t("err.pw2_no_node", id=node_id),
+                transport=self.device.transport,
+                data={"error": "pw2_no_node", "id": node_id},
+            )
+        existing = _options(sec)
+        if _as_text(existing.get("protocol")) != "_shunt":
+            return CommandResult.fail(
+                t("err.pw2_not_shunt", id=node_id),
+                transport=self.device.transport,
+                data={"error": "pw2_not_shunt", "id": node_id},
+            )
+        errors: list[str] = []
+        updates: dict[str, Any] = {}
+        clear: set[str] = {str(k).strip() for k in unset_rules if str(k).strip()}
+        if remarks is not None:
+            clean_remarks = remarks.strip()
+            if not clean_remarks:
+                errors.append(t("err.pw2_node_required", field="remarks"))
+            else:
+                updates["remarks"] = clean_remarks
+        if group is not None:
+            if group.strip():
+                updates["group"] = group.strip()
+            else:
+                clear.add("group")
+        if default_node is not None:
+            clean_default = default_node.strip()
+            if not clean_default:
+                errors.append(t("err.pw2_node_required", field="default_node"))
+            else:
+                err = self._validate_shunt_target(values, clean_default, self_id=node_id)
+                if err:
+                    errors.append(err)
+                else:
+                    updates["default_node"] = clean_default
+        valid_rules = {r["id"] for r in parse_shunt_rules(values)}
+        for rule_id, target in (rules or {}).items():
+            rid = str(rule_id or "").strip()
+            tgt = str(target or "").strip()
+            if rid not in valid_rules:
+                errors.append(t("err.pw2_no_rule", id=rid))
+                continue
+            if not tgt or tgt == "nil":
+                clear.add(rid)
+                continue
+            err = self._validate_shunt_target(values, tgt, self_id=node_id)
+            if err:
+                errors.append(f"{rid}: {err}")
+                continue
+            updates[rid] = tgt
+            clear.discard(rid)
+        if errors:
+            return CommandResult.fail(
+                t("err.pw2_shunt_invalid", error="; ".join(errors)),
+                transport=self.device.transport,
+                data={"error": "pw2_shunt_invalid", "errors": errors},
+            )
+        if not updates and not clear:
+            return CommandResult.fail(
+                t("err.pw2_node_need_patch"),
+                transport=self.device.transport,
+                data={"error": "pw2_node_need_patch"},
+            )
+        after = dict(existing)
+        after.update(updates)
+        for key in clear:
+            after.pop(key, None)
+        changed = after != existing
+        bound_rules = {k: _as_text(v) for k, v in after.items() if k in valid_rules and _as_text(v)}
+        payload = {
+            "id": node_id,
+            "remarks": _as_text(after.get("remarks")) or node_id,
+            "type": _as_text(after.get("type")),
+            "protocol": "_shunt",
+            "default_node": _as_text(after.get("default_node")),
+            "rules": bound_rules,
+            "before": existing,
+            "after": after,
+            "changed": changed,
+            "dry_run": dry_run,
+            "applied": False,
+        }
+        if dry_run or not changed:
+            return self._ok(payload, "pw2_shunt")
+        try:
+            with self._uci_batch():
+                if updates:
+                    self.device.uci.set_values("passwall2", node_id, updates)
+                if clear:
+                    self.device.uci.delete("passwall2", node_id, options=sorted(clear))
+                self.device.uci.commit("passwall2")
+        except DeviceCommandError as e:
+            return self._write_error(e)
+        fresh = self._values()
+        mismatch = self._option_mismatch(_options(fresh.get(node_id) or {}), updates, clear)
+        if mismatch:
+            return CommandResult.fail(
+                t("err.pw2_write_not_persisted", keys=", ".join(mismatch)),
+                transport=self.device.transport,
+                data={"error": "pw2_write_not_persisted", "id": node_id, "keys": mismatch},
+            )
+        return self._finish_write(
+            payload,
+            kind="pw2_shunt",
+            apply=apply,
+            saved=t("msg.pw2_node_saved"),
+            committed=t("msg.pw2_node_committed"),
+        )
+
+    def forwarding_set(
+        self, fields: dict[str, str], *, apply: bool = False,
+        expected: tuple[str, dict[str, str]] | None = None,
+    ) -> CommandResult:
+        if not fields or not fields.keys() <= set(FORWARDING_PORT_FIELDS):
+            return CommandResult.fail(
+                "Specify one or more supported TCP/UDP forwarding port fields",
+                data={"error": "pw2_forwarding_fields"},
+            )
+        try:
+            requested = {key: _forwarding_ports(value) for key, value in fields.items()}
+            if any(not value and key in {"tcp_redir_ports", "udp_redir_ports"} for key, value in requested.items()):
+                raise ValueError("Forwarded-port fields require an explicit port or range")
+        except ValueError as exc:
+            return CommandResult.fail(str(exc), data={"error": "pw2_forwarding_ports"})
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        sections = [key for key, row in values.items() if row.get(".type") == "global_forwarding"]
+        if len(sections) != 1:
+            return CommandResult.fail(
+                "Expected exactly one PassWall2 global forwarding section",
+                data={"error": "pw2_forwarding_section"},
+            )
+        section = sections[0]
+        before = {key: _as_text(values[section].get(key)) for key in requested}
+        changes = {key: value for key, value in requested.items() if before[key] != value}
+        payload = {"section": section, "before": before, "after": requested, "changed": bool(changes),
+                   "restart_requested": apply, "committed": False, "restart_attempted": False, "applied": False}
+        if expected is None:
+            return self._ok(payload, "pw2_forwarding")
+        if expected != (section, before):
+            return CommandResult.fail(
+                "Global forwarding ports changed after preview. Preview again before applying.",
+                data={**payload, "error": "pw2_forwarding_stale"},
+            )
+        if not changes:
+            return self._ok(payload, "pw2_forwarding")
+        try:
+            with self._uci_batch():
+                self.device.uci.set_values("passwall2", section, changes)
+                self.device.uci.commit("passwall2")
+        except DeviceCommandError as exc:
+            return self._write_error(exc)
+        payload["committed"] = True
+        try:
+            fresh = self._values()
+        except (DeviceCommandError, DeviceConnectionError) as exc:
+            return CommandResult.fail(str(exc), data={**payload, "error": "pw2_forwarding_readback"})
+        if self._option_mismatch(fresh.get(section, {}), changes, set()):
+            return CommandResult.fail(
+                "Global forwarding ports could not be confirmed after commit",
+                data={**payload, "error": "pw2_forwarding_readback"},
+            )
+        if apply:
+            payload["restart_attempted"] = True
+            payload["applied"], error = self._apply()
+            if not payload["applied"]:
+                return CommandResult.fail(
+                    error or "PassWall2 restart failed",
+                    data={**payload, "error": "pw2_forwarding_restart"},
+                )
+        return self._ok(payload, "pw2_forwarding")
+
     def _app_section(self, values: dict[str, dict[str, Any]]) -> dict[str, Any]:
         return _options(_section(values, "global_app"))
 
@@ -1458,6 +2171,7 @@ class PassWall2Service:
         *,
         since: datetime | None = None,
         until: datetime | None = None,
+        grep: str | None = None,
         verify: bool = True,
     ) -> CommandResult:
         if verify:
@@ -1477,21 +2191,138 @@ class PassWall2Service:
             tail=tail,
             since=since,
             until=until,
+            grep=grep,
         )
+        data: dict[str, Any] = {
+            "id": acl_id,
+            "enabled": ok,
+            "log_file": acl_log_path(acl_id),
+            "entries": entries,
+            "count": len(entries),
+            "tail": tail,
+            **_pw2_log_window(since, until),
+        }
+        if grep:
+            data["grep"] = grep
         return CommandResult(
             ok=ok,
-            data={
-                "id": acl_id,
-                "enabled": ok,
-                "log_file": acl_log_path(acl_id),
-                "entries": entries,
-                "count": len(entries),
-                "tail": tail,
-                **_pw2_log_window(since, until),
-            },
+            data=data,
             message=message,
             transport=self.device.transport,
             kind="pw2_acl_log",
+        )
+
+    def acl_stats(self, *, top: int = 5) -> CommandResult:
+        """Aggregate Bandix/neighbor traffic and connections grouped by PassWall2 ACL."""
+        from openwrt_cli.services.network import NetworkService, _fmt_bytes, _fmt_rate
+
+        values = self._require()
+        if isinstance(values, CommandResult):
+            return values
+        acls = parse_acl(values)
+        neigh = NetworkService(self.device).neighbors(usage=True, live=False)
+        if not neigh.ok:
+            return neigh
+        devices = list((neigh.data or {}).get("neighbors") or [])
+        source = (neigh.data or {}).get("source") or "arp"
+        top_n = max(1, min(int(top or 5), 50))
+
+        def _summarize(group_devices: list[dict[str, Any]]) -> dict[str, Any]:
+            rx_bytes = sum(int(d.get("rx_bytes") or 0) for d in group_devices)
+            tx_bytes = sum(int(d.get("tx_bytes") or 0) for d in group_devices)
+            wan_rx_bytes = sum(int(d.get("wan_rx_bytes") or 0) for d in group_devices)
+            wan_tx_bytes = sum(int(d.get("wan_tx_bytes") or 0) for d in group_devices)
+            rx_bps = sum(float(d.get("rx_bps") or 0.0) for d in group_devices)
+            tx_bps = sum(float(d.get("tx_bps") or 0.0) for d in group_devices)
+            wan_rx_bps = sum(float(d.get("wan_rx_bps") or 0.0) for d in group_devices)
+            wan_tx_bps = sum(float(d.get("wan_tx_bps") or 0.0) for d in group_devices)
+            conns = sum(int(d.get("conns") or 0) for d in group_devices)
+            tcp = sum(int(d.get("tcp") or 0) for d in group_devices)
+            udp = sum(int(d.get("udp") or 0) for d in group_devices)
+            ranked = sorted(
+                group_devices,
+                key=lambda d: (
+                    float(d.get("wan_rx_bps") or 0.0) + float(d.get("wan_tx_bps") or 0.0),
+                    float(d.get("rx_bps") or 0.0) + float(d.get("tx_bps") or 0.0),
+                    int(d.get("rx_bytes") or 0) + int(d.get("tx_bytes") or 0),
+                ),
+                reverse=True,
+            )[:top_n]
+            top_rows = [
+                {
+                    "ip": d.get("ip") or "",
+                    "mac": d.get("mac") or "",
+                    "hostname": d.get("hostname") or "",
+                    "rx_bytes": int(d.get("rx_bytes") or 0),
+                    "tx_bytes": int(d.get("tx_bytes") or 0),
+                    "rx_human": _fmt_bytes(int(d.get("rx_bytes") or 0)),
+                    "tx_human": _fmt_bytes(int(d.get("tx_bytes") or 0)),
+                    "rx_bps": float(d.get("rx_bps") or 0.0),
+                    "tx_bps": float(d.get("tx_bps") or 0.0),
+                    "rx_rate": _fmt_rate(float(d.get("rx_bps") or 0.0)),
+                    "tx_rate": _fmt_rate(float(d.get("tx_bps") or 0.0)),
+                    "conns": int(d.get("conns") or 0),
+                }
+                for d in ranked
+            ]
+            return {
+                "device_count": len(group_devices),
+                "rx_bytes": rx_bytes,
+                "tx_bytes": tx_bytes,
+                "wan_rx_bytes": wan_rx_bytes,
+                "wan_tx_bytes": wan_tx_bytes,
+                "rx_human": _fmt_bytes(rx_bytes),
+                "tx_human": _fmt_bytes(tx_bytes),
+                "wan_rx_human": _fmt_bytes(wan_rx_bytes),
+                "wan_tx_human": _fmt_bytes(wan_tx_bytes),
+                "rx_bps": rx_bps,
+                "tx_bps": tx_bps,
+                "wan_rx_bps": wan_rx_bps,
+                "wan_tx_bps": wan_tx_bps,
+                "rx_rate": _fmt_rate(rx_bps),
+                "tx_rate": _fmt_rate(tx_bps),
+                "wan_rx_rate": _fmt_rate(wan_rx_bps),
+                "wan_tx_rate": _fmt_rate(wan_tx_bps),
+                "conns": conns,
+                "tcp": tcp,
+                "udp": udp,
+                "top_devices": top_rows,
+            }
+
+        remaining = list(devices)
+        acl_rows: list[dict[str, Any]] = []
+        for rule in acls:
+            matched: list[dict[str, Any]] = []
+            if rule.get("enabled"):
+                sources = rule.get("sources") or []
+                still: list[dict[str, Any]] = []
+                for dev in remaining:
+                    if any(match_acl_source(src, ip=str(dev.get("ip") or ""), mac=str(dev.get("mac") or "")) for src in sources):
+                        matched.append(dev)
+                    else:
+                        still.append(dev)
+                remaining = still
+            acl_rows.append({
+                "id": rule["id"],
+                "remarks": rule["remarks"],
+                "enabled": rule["enabled"],
+                "node": rule["node"],
+                "node_remarks": rule["node_remarks"],
+                "sources": rule["sources"],
+                **_summarize(matched),
+            })
+
+        return CommandResult.ok_data(
+            {
+                "source": source,
+                "acl_enable": acl_enable(values),
+                "acls": acl_rows,
+                "unmatched": _summarize(remaining),
+            },
+            transport=self.device.transport,
+            kind="pw2_acl_stats",
+            warnings=list(neigh.warnings or []),
+            degraded=neigh.degraded,
         )
 
     def _read_acl_log(self, acl_id: str) -> str:

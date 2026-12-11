@@ -14,6 +14,21 @@ The English section becomes the GitHub Release body, with a link to the Chinese 
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-10
+
+### Added
+
+- Add PassWall2 shunt rules (`shunt_rules`) management across CLI (`openwrt passwall2 rule list|show|add|set|delete` and `rule domain add|remove`), MCP (`passwall2_rules`, `passwall2_rule_show`, `passwall2_rule_add|set|delete`, `passwall2_rule_domain_add|remove`), and TUI (`RuleFormModal` with `a`/`e`/`Del` and in-use reference protection).
+- Add validated PassWall2 `_shunt` node orchestration across CLI (`openwrt passwall2 shunt create|set` with `--dry-run` preview), MCP (`passwall2_shunt_create`, `passwall2_shunt_set`), and TUI (`ShuntFormModal` via `s` to create or `e` on existing `_shunt` nodes).
+- Add PassWall2 ACL Bandix traffic aggregation (`openwrt passwall2 acl stats`, MCP `passwall2_acl_stats`, and Bandix traffic/top-device summary in TUI ACL details).
+- Add case-insensitive `--grep` filtering to `openwrt passwall2 acl log` and expose `passwall2_acl_log` in MCP.
+- Add global `--profile` option to the CLI, plus `openwrt network overview` and `openwrt sample query` to align CLI capabilities with MCP.
+- Add `openwrt network set-dhcp-mode` / MCP `network_set_dhcp_mode` and `openwrt passwall2 forwarding set` / MCP `passwall2_forwarding_set` with preview and two-step confirmation flows.
+
+### Improved
+
+- Keep the TUI viewport stable during table refreshes.
+
 ## [1.4.0] - 2026-11-21
 
 ### Added

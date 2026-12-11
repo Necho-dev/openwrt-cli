@@ -317,7 +317,7 @@ def format_subscribe_detail(item: dict | None) -> Group | Text:
 
 def format_rule_detail(item: dict | None) -> Group | Text:
     if not item:
-        return Text(t("pw2.pick_rule"))
+        return Group(Text(t("pw2.pick_rule")), Text(""), highlight_keys(t("pw2.rule_keys")))
     keys = ("id", "network", "domain_list", "ip_list")
     extra = [
         (k, v) for k, v in (item.get("options") or {}).items()
@@ -326,6 +326,8 @@ def format_rule_detail(item: dict | None) -> Group | Text:
     return _titled(
         str(item.get("remarks") or item.get("id") or ""),
         _kv_table([(k, item.get(k)) for k in keys] + extra),
+        Text(""),
+        highlight_keys(t("pw2.rule_keys")),
     )
 
 
@@ -351,7 +353,44 @@ def format_rules_geo(fields: dict | None) -> Group | Text:
     )
 
 
-def format_acl_detail(item: dict | None) -> Group | Text:
+def _acl_stats_block(stats: dict) -> Group:
+    table = Table(
+        show_header=False,
+        box=None,
+        padding=(0, 2, 0, 0),
+        expand=False,
+        pad_edge=False,
+        collapse_padding=False,
+    )
+    table.add_column("k", style="dim", no_wrap=True, min_width=14, max_width=16)
+    table.add_column("v", style="bold #f2f6fb", overflow="fold")
+    table.add_row(t("pw2.acl.stats_devices"), str(stats.get("device_count", 0)))
+    table.add_row(
+        t("col.connections"),
+        f"{stats.get('conns', 0)} (TCP {stats.get('tcp', 0)} / UDP {stats.get('udp', 0)})",
+    )
+    table.add_row(
+        t("col.received"),
+        f"{stats.get('rx_human') or '—'}  ({stats.get('rx_rate') or '—'})",
+    )
+    table.add_row(
+        t("col.sent"),
+        f"{stats.get('tx_human') or '—'}  ({stats.get('tx_rate') or '—'})",
+    )
+    top_lines = []
+    for dev in (stats.get("top_devices") or [])[:5]:
+        host = f" ({dev['hostname']})" if dev.get("hostname") else ""
+        top_lines.append(
+            f"{dev.get('ip') or dev.get('mac') or '—'}{host}  "
+            f"↓{dev.get('rx_rate') or '—'} ↑{dev.get('tx_rate') or '—'}  "
+            f"{dev.get('conns', 0)} conns"
+        )
+    if top_lines:
+        table.add_row(t("pw2.acl.stats_top"), "\n".join(top_lines))
+    return Group(Text(t("pw2.acl.stats_title"), style="bold #7ec8ff"), table)
+
+
+def format_acl_detail(item: dict | None, stats: dict | None = None) -> Group | Text:
     if not item:
         return Group(Text(t("pw2.pick_acl")), Text(""), highlight_keys(t("pw2.acl_keys")))
     keys = [
@@ -368,12 +407,11 @@ def format_acl_detail(item: dict | None) -> Group | Text:
         "remote_dns_query_strategy", "dns_redirect",
         "log", "loglevel", "log_file",
     ))
-    return _titled(
-        str(item.get("remarks") or item.get("id") or ""),
-        _acl_kv_table([(k, item.get(k)) for k in keys]),
-        Text(""),
-        highlight_keys(t("pw2.acl_keys")),
-    )
+    blocks: list = [_acl_kv_table([(k, item.get(k)) for k in keys])]
+    if stats:
+        blocks.extend((Text(""), _acl_stats_block(stats)))
+    blocks.extend((Text(""), highlight_keys(t("pw2.acl_keys"))))
+    return _titled(str(item.get("remarks") or item.get("id") or ""), *blocks)
 
 
 def _acl_kv_table(items: list[tuple[str, object]]) -> Table:
@@ -1210,4 +1248,370 @@ def _acl_select_options(kind: str, key: str, current: str, nodes: list[dict]) ->
     if current and current not in values:
         pairs = [*pairs, (current, current)]
     return pairs
+
+
+class RuleFormModal(ModalScreen[bool]):
+    """Add or edit a PassWall2 shunt_rules section."""
+
+    CSS = """
+    RuleFormModal { align: center middle; }
+    #pw2-rf-box {
+        width: 92;
+        max-width: 96%;
+        height: 88%;
+        max-height: 90%;
+        background: #12283f;
+        border: solid #4c8dff;
+        padding: 1 2;
+        overflow: hidden;
+    }
+    #pw2-rf-title { height: 2; color: #7ec8ff; text-style: bold; content-align: left middle; }
+    #pw2-rf-fields { height: 1fr; overflow-y: auto; }
+    .pw2-rf-row { height: 2; margin: 0; }
+    .pw2-rf-row-list { height: 8; margin: 0; }
+    .pw2-rf-label { width: 14; height: 2; color: #8aa4b8; content-align: left middle; }
+    .pw2-rf-row-list .pw2-rf-label { height: 8; content-align: left top; padding-top: 1; }
+    #pw2-rf-box Input, #pw2-rf-box Select, #pw2-rf-box SelectCurrent, #pw2-rf-box TextArea {
+        width: 1fr;
+        height: 1;
+        min-height: 1;
+        border: none;
+        padding: 0 1;
+        color: #f2f6fb;
+        background: #16324d;
+    }
+    #pw2-rf-box TextArea {
+        height: 7;
+        min-height: 7;
+    }
+    #pw2-rf-box SelectOverlay {
+        background: #16324d;
+        border: solid #4c8dff;
+        color: #f2f6fb;
+    }
+    #pw2-rf-error { height: 1; color: #ed5c5c; display: none; }
+    #pw2-rf-foot { height: 5; margin-top: 1; }
+    #pw2-rf-hint { height: 1; text-wrap: nowrap; }
+    #pw2-rf-btns { height: 3; width: 1fr; align: right middle; }
+    #pw2-rf-btns Button {
+        width: 14;
+        min-width: 14;
+        margin-left: 1;
+        content-align: center middle;
+        text-align: center;
+    }
+    """
+    BINDINGS = [
+        Binding("escape", "cancel", t("action.cancel"), show=False, priority=True),
+        Binding("ctrl+s", "save", t("action.confirm"), show=False, priority=True),
+    ]
+
+    def __init__(self, device: DeviceClient, rule: dict | None = None) -> None:
+        super().__init__()
+        self.device = device
+        self.rule = rule or {}
+
+    def compose(self) -> ComposeResult:
+        from openwrt_cli.services.passwall2 import SHUNT_RULE_NETWORKS, parse_rule_lines
+
+        rule_id = str(self.rule.get("id") or "")
+        title = t("pw2.rule.edit") if rule_id else t("pw2.rule.add")
+        if rule_id:
+            title = f"{title}  {self.rule.get('remarks') or ''}  {rule_id}"
+        opts = self.rule.get("options") or {}
+        network = str(opts.get("network") or self.rule.get("network") or "tcp,udp").strip().lower()
+        if network not in SHUNT_RULE_NETWORKS:
+            network = "tcp,udp"
+        domains = "\n".join(parse_rule_lines(opts.get("domain_list") if "domain_list" in opts else self.rule.get("domain_list")))
+        ips = "\n".join(parse_rule_lines(opts.get("ip_list") if "ip_list" in opts else self.rule.get("ip_list")))
+        with Vertical(id="pw2-rf-box"):
+            yield Static(title, id="pw2-rf-title")
+            with Vertical(id="pw2-rf-fields"):
+                if not rule_id:
+                    with Horizontal(classes="pw2-rf-row"):
+                        yield Static(uci_label("id"), classes="pw2-rf-label")
+                        yield Input(value="", placeholder="DirectOSS (optional)", id="pw2-rf-id")
+                with Horizontal(classes="pw2-rf-row"):
+                    yield Static(uci_label("remarks"), classes="pw2-rf-label")
+                    yield Input(value=str(opts.get("remarks") or self.rule.get("remarks") or ""), id="pw2-rf-remarks")
+                with Horizontal(classes="pw2-rf-row"):
+                    yield Static(uci_label("network"), classes="pw2-rf-label")
+                    yield Select(
+                        [(n, n) for n in SHUNT_RULE_NETWORKS],
+                        value=network,
+                        allow_blank=False,
+                        compact=True,
+                        id="pw2-rf-network",
+                    )
+                with Horizontal(classes="pw2-rf-row-list"):
+                    yield Static(uci_label("domain_list"), classes="pw2-rf-label")
+                    yield TextArea(domains, id="pw2-rf-domain_list", show_line_numbers=False, soft_wrap=False)
+                with Horizontal(classes="pw2-rf-row-list"):
+                    yield Static(uci_label("ip_list"), classes="pw2-rf-label")
+                    yield TextArea(ips, id="pw2-rf-ip_list", show_line_numbers=False, soft_wrap=False)
+            yield Static("", id="pw2-rf-error")
+            with Vertical(id="pw2-rf-foot"):
+                yield Static(highlight_keys(t("pw2.acl.save")), id="pw2-rf-hint")
+                with Horizontal(id="pw2-rf-btns"):
+                    yield Button(t("action.cancel").upper(), id="cancel")
+                    yield Button(t("action.confirm").upper(), id="ok", variant="success")
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            await self.action_save()
+        else:
+            self.dismiss(False)
+
+    def _show_error(self, message: str) -> None:
+        err = self.query_one("#pw2-rf-error", Static)
+        err.update(message)
+        err.display = True
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+    async def action_save(self) -> None:
+        from openwrt_cli.services.passwall2 import PassWall2Service, parse_rule_lines
+        from openwrt_cli.tui.app import ConfirmModal
+
+        rule_id = str(self.rule.get("id") or "")
+        name = None if rule_id else (self.query_one("#pw2-rf-id", Input).value.strip() or None)
+        remarks = self.query_one("#pw2-rf-remarks", Input).value.strip()
+        network = _widget_value(self.query_one("#pw2-rf-network", Select), "select")
+        domains = parse_rule_lines(self.query_one("#pw2-rf-domain_list", TextArea).text)
+        ips = parse_rule_lines(self.query_one("#pw2-rf-ip_list", TextArea).text)
+        fields: dict[str, object] = {
+            "remarks": remarks,
+            "network": network or "tcp,udp",
+            "domain_list": domains,
+            "ip_list": ips,
+        }
+        confirm = t("confirm.pw2_rule_set", id=rule_id) if rule_id else t("confirm.pw2_rule_add")
+        if not await self.app.push_screen_wait(ConfirmModal(confirm)):
+            return
+        svc = PassWall2Service(self.device)
+        result = svc.rule_set(rule_id, fields) if rule_id else svc.rule_add(fields, name=name)
+        if not result.ok:
+            self._show_error(result.message or t("err.pw2_rule_invalid", error=""))
+            return
+        self.dismiss(True)
+
+
+def _shunt_target_options(nodes: list[dict], *, self_id: str = "", include_default: bool = False) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = [
+        (f"{t('pw2.shunt.direct')} (_direct)", "_direct"),
+        (f"{t('pw2.shunt.blackhole')} (_blackhole)", "_blackhole"),
+    ]
+    if include_default:
+        pairs.append((f"{t('pw2.shunt.default')} (_default)", "_default"))
+    for item in nodes:
+        nid = str(item.get("id") or "")
+        if not nid or nid == self_id:
+            continue
+        pairs.append((f"{item.get('remarks') or nid}  {nid}", nid))
+    return pairs
+
+
+class ShuntFormModal(ModalScreen[bool]):
+    """Create or edit a PassWall2 _shunt node with rule bindings."""
+
+    CSS = """
+    ShuntFormModal { align: center middle; }
+    #pw2-sf-box {
+        width: 92;
+        max-width: 96%;
+        height: 88%;
+        max-height: 90%;
+        background: #12283f;
+        border: solid #4c8dff;
+        padding: 1 2;
+        overflow: hidden;
+    }
+    #pw2-sf-title { height: 2; color: #7ec8ff; text-style: bold; content-align: left middle; }
+    #pw2-sf-fields { height: 1fr; overflow-y: auto; }
+    .pw2-sf-row { height: 2; margin: 0; }
+    .pw2-sf-label { width: 18; height: 2; color: #8aa4b8; content-align: left middle; }
+    .pw2-sf-sep { height: 2; color: #7ec8ff; text-style: bold; content-align: left bottom; }
+    #pw2-sf-box Input, #pw2-sf-box Select, #pw2-sf-box SelectCurrent {
+        width: 1fr;
+        height: 1;
+        min-height: 1;
+        border: none;
+        padding: 0 1;
+        color: #f2f6fb;
+        background: #16324d;
+    }
+    #pw2-sf-box SelectOverlay {
+        background: #16324d;
+        border: solid #4c8dff;
+        color: #f2f6fb;
+    }
+    #pw2-sf-error { height: 1; color: #ed5c5c; display: none; }
+    #pw2-sf-foot { height: 5; margin-top: 1; }
+    #pw2-sf-hint { height: 1; text-wrap: nowrap; }
+    #pw2-sf-btns { height: 3; width: 1fr; align: right middle; }
+    #pw2-sf-btns Button {
+        width: 14;
+        min-width: 14;
+        margin-left: 1;
+        content-align: center middle;
+        text-align: center;
+    }
+    """
+    BINDINGS = [
+        Binding("escape", "cancel", t("action.cancel"), show=False, priority=True),
+        Binding("ctrl+s", "save", t("action.confirm"), show=False, priority=True),
+    ]
+
+    def __init__(
+        self,
+        device: DeviceClient,
+        node: dict | None = None,
+        *,
+        nodes: list[dict] | None = None,
+        rules: list[dict] | None = None,
+    ) -> None:
+        super().__init__()
+        self.device = device
+        self.node = node or {}
+        self.nodes = nodes or []
+        self.rules = rules or []
+
+    def compose(self) -> ComposeResult:
+        from openwrt_cli.services.passwall2 import SHUNT_NODE_TYPES
+
+        node_id = str(self.node.get("id") or "")
+        opts = self.node.get("options") or {}
+        title = t("pw2.shunt.edit") if node_id else t("pw2.shunt.add")
+        if node_id:
+            title = f"{title}  {self.node.get('remarks') or ''}  {node_id}"
+        type_val = str(opts.get("type") or self.node.get("type") or "sing-box")
+        if type_val not in SHUNT_NODE_TYPES:
+            type_val = "sing-box"
+        default_opts = _shunt_target_options(self.nodes, self_id=node_id, include_default=False)
+        default_val = str(opts.get("default_node") or "")
+        if default_val and default_val not in {v for _, v in default_opts}:
+            default_opts.append((default_val, default_val))
+        rule_opts = _shunt_target_options(self.nodes, self_id=node_id, include_default=True)
+        with Vertical(id="pw2-sf-box"):
+            yield Static(title, id="pw2-sf-title")
+            with Vertical(id="pw2-sf-fields"):
+                with Horizontal(classes="pw2-sf-row"):
+                    yield Static(uci_label("remarks"), classes="pw2-sf-label")
+                    yield Input(value=str(opts.get("remarks") or self.node.get("remarks") or ""), id="pw2-sf-remarks")
+                with Horizontal(classes="pw2-sf-row"):
+                    yield Static(uci_label("group"), classes="pw2-sf-label")
+                    yield Input(value=str(opts.get("group") or self.node.get("group") or ""), id="pw2-sf-group")
+                if not node_id:
+                    with Horizontal(classes="pw2-sf-row"):
+                        yield Static(uci_label("type"), classes="pw2-sf-label")
+                        yield Select(
+                            [(n, n) for n in SHUNT_NODE_TYPES],
+                            value=type_val,
+                            allow_blank=False,
+                            compact=True,
+                            id="pw2-sf-type",
+                        )
+                with Horizontal(classes="pw2-sf-row"):
+                    yield Static(uci_label("default_node"), classes="pw2-sf-label")
+                    yield Select(
+                        default_opts,
+                        value=default_val or Select.NULL,
+                        allow_blank=True,
+                        prompt="—",
+                        compact=True,
+                        id="pw2-sf-default_node",
+                    )
+                if self.rules:
+                    yield Static(t("section.rules"), classes="pw2-sf-sep")
+                    for rule in self.rules:
+                        rid = str(rule.get("id") or "")
+                        if not rid:
+                            continue
+                        cur = str(opts.get(rid) or "")
+                        cur_opts = list(rule_opts)
+                        if cur and cur not in {v for _, v in cur_opts}:
+                            cur_opts.append((cur, cur))
+                        label = str(rule.get("remarks") or rid)
+                        with Horizontal(classes="pw2-sf-row"):
+                            yield Static(label, classes="pw2-sf-label")
+                            yield Select(
+                                cur_opts,
+                                value=cur or Select.NULL,
+                                allow_blank=True,
+                                prompt="—",
+                                compact=True,
+                                id=f"pw2-sf-rule-{rid}",
+                            )
+            yield Static("", id="pw2-sf-error")
+            with Vertical(id="pw2-sf-foot"):
+                yield Static(highlight_keys(t("pw2.acl.save")), id="pw2-sf-hint")
+                with Horizontal(id="pw2-sf-btns"):
+                    yield Button(t("action.cancel").upper(), id="cancel")
+                    yield Button(t("action.confirm").upper(), id="ok", variant="success")
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            await self.action_save()
+        else:
+            self.dismiss(False)
+
+    def _show_error(self, message: str) -> None:
+        err = self.query_one("#pw2-sf-error", Static)
+        err.update(message)
+        err.display = True
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+    async def action_save(self) -> None:
+        from openwrt_cli.services.passwall2 import PassWall2Service
+        from openwrt_cli.tui.app import ConfirmModal
+
+        node_id = str(self.node.get("id") or "")
+        remarks = self.query_one("#pw2-sf-remarks", Input).value.strip()
+        group = self.query_one("#pw2-sf-group", Input).value.strip()
+        default_node = _widget_value(self.query_one("#pw2-sf-default_node", Select), "select")
+        bound: dict[str, str] = {}
+        unset_rules: list[str] = []
+        existing_opts = self.node.get("options") or {}
+        for rule in self.rules:
+            rid = str(rule.get("id") or "")
+            if not rid:
+                continue
+            val = _widget_value(self.query_one(f"#pw2-sf-rule-{rid}", Select), "select")
+            if val:
+                bound[rid] = val
+            elif node_id and existing_opts.get(rid):
+                unset_rules.append(rid)
+        confirm = (
+            t("confirm.pw2_shunt_set", id=node_id)
+            if node_id
+            else t("confirm.pw2_shunt_create", remarks=remarks or "—")
+        )
+        if not await self.app.push_screen_wait(ConfirmModal(confirm)):
+            return
+        svc = PassWall2Service(self.device)
+        if node_id:
+            result = svc.shunt_set(
+                node_id,
+                remarks=remarks,
+                default_node=default_node,
+                rules=bound,
+                unset_rules=unset_rules,
+                group=group,
+            )
+        else:
+            type_name = _widget_value(self.query_one("#pw2-sf-type", Select), "select") or "sing-box"
+            result = svc.shunt_create(
+                remarks=remarks,
+                default_node=default_node,
+                rules=bound,
+                type_name=type_name,
+                group=group or None,
+            )
+        if not result.ok:
+            self._show_error(result.message or t("err.pw2_shunt_invalid", error=""))
+            return
+        self.dismiss(True)
 

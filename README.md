@@ -182,6 +182,7 @@ openwrt network routes
 openwrt network rules
 openwrt network neighbors          # IPv4 neighbors; Bandix overlays device rates when present
 openwrt network set-hostname --mac aa:bb:cc:dd:ee:ff --name phone --yes
+openwrt network dhcp
 openwrt network leases
 openwrt network static-leases
 openwrt network set-static-lease --mac 02:11:22:33:44:55 --ip 192.168.1.50 --hostname printer
@@ -192,7 +193,7 @@ openwrt network lan show
 openwrt network reload --yes
 ```
 
-Use `network leases` for active leases and `network static-leases` for configured reservations. `set-static-lease` applies an IPv4 reservation by MAC after checking both lists for conflicts. Static lease commands support LuCI HTTP(S) and SSH.
+Use `network leases` for active leases and `network static-leases` for configured reservations. `set-static-lease` applies an IPv4 reservation by MAC after checking both lists for conflicts. Static lease commands support LuCI HTTP(S) and SSH. `network set-dhcp-mode static-only` enables LAN DHCPv4 for existing static reservations without a dynamic pool. Use `network set-dhcp-mode off` to disable LAN DHCPv4 while preserving reservations and IPv6 settings. If dnsmasq imports `/etc/ethers`, those entries also count as reservations.
 
 `qos` is OpenWrt SQM / `tc` (`luci-app-sqm`), not Bandix per-device limits.
 

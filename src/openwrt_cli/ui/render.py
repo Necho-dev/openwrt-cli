@@ -538,6 +538,114 @@ def _render_text(console: Console, result: CommandResult) -> None:
             [t("pw2.acl.applied"), t("label.yes") if data.get("applied") else t("label.no")],
         ])
         return
+    if kind == "pw2_rule" and isinstance(data, dict) and data.get("rule"):
+        from openwrt_cli.services.passwall2 import format_uci_value, uci_label
+
+        row = data.get("rule") or {}
+        keys = ("id", "remarks", "network", "domain_list", "ip_list")
+        extra = [
+            (k, v) for k, v in (row.get("options") or {}).items()
+            if k not in {"remarks", "network", "domain_list", "ip_list"}
+        ]
+        _table(console, [t("col.item"), t("col.value")], [
+            [uci_label(key), format_uci_value(key, row.get(key))]
+            for key in keys
+        ] + [[uci_label(k), format_uci_value(k, v)] for k, v in extra])
+        return
+    if kind == "pw2_rule" and isinstance(data, dict):
+        rows = [
+            [t("pw2.opt.id"), data.get("id") or "—"],
+            [t("pw2.opt.remarks"), data.get("remarks") or "—"],
+            [t("pw2.acl.applied"), t("label.yes") if data.get("applied") else t("label.no")],
+        ]
+        if data.get("deleted"):
+            rows.append([t("pw2.acl.deleted"), t("label.yes")])
+        _table(console, [t("col.item"), t("col.value")], rows)
+        return
+    if kind == "pw2_rule_domain" and isinstance(data, dict):
+        from openwrt_cli.services.passwall2 import format_uci_value, uci_label
+
+        change = data.get("added") if "added" in data else data.get("removed")
+        change_key = "pw2.acl.added" if "added" in data else "pw2.acl.removed"
+        _table(console, [t("col.item"), t("col.value")], [
+            [t("pw2.opt.id"), data.get("id") or "—"],
+            [uci_label("domain_list"), format_uci_value("domain_list", data.get("domain_list"))],
+            [t(change_key), format_uci_value("domain_list", change or [])],
+            [t("pw2.acl.applied"), t("label.yes") if data.get("applied") else t("label.no")],
+        ])
+        return
+    if kind == "pw2_shunt" and isinstance(data, dict):
+        rules = data.get("rules") or {}
+        rules_str = ", ".join(f"{k}={v}" for k, v in rules.items()) if rules else "—"
+        rows = [
+            [t("pw2.opt.id"), data.get("id") or "(dry-run)"],
+            [t("pw2.opt.remarks"), data.get("remarks") or "—"],
+            [t("pw2.opt.type"), data.get("type") or "—"],
+            [t("pw2.opt.default_node"), data.get("default_node") or "—"],
+            [t("section.rules"), rules_str],
+            ["dry_run", _yn(bool(data.get("dry_run")))],
+            [t("pw2.node.applied"), _yn(bool(data.get("applied")))],
+        ]
+        _table(console, [t("col.item"), t("col.value")], rows)
+        return
+    if kind == "pw2_acl_stats" and isinstance(data, dict):
+        rows = []
+        for a in data.get("acls") or []:
+            top_ips = ", ".join(d.get("ip") or d.get("mac") or "—" for d in (a.get("top_devices") or [])[:3]) or "—"
+            rows.append([
+                a.get("id") or "",
+                a.get("remarks") or "—",
+                a.get("node_remarks") or a.get("node") or "—",
+                str(a.get("device_count", 0)),
+                a.get("rx_human") or "—",
+                a.get("tx_human") or "—",
+                a.get("rx_rate") or "—",
+                a.get("tx_rate") or "—",
+                str(a.get("conns", 0)),
+                top_ips,
+            ])
+        unmatched = data.get("unmatched") or {}
+        if unmatched.get("device_count"):
+            top_ips = ", ".join(d.get("ip") or d.get("mac") or "—" for d in (unmatched.get("top_devices") or [])[:3]) or "—"
+            rows.append([
+                "—",
+                "(unmatched)",
+                "—",
+                str(unmatched.get("device_count", 0)),
+                unmatched.get("rx_human") or "—",
+                unmatched.get("tx_human") or "—",
+                unmatched.get("rx_rate") or "—",
+                unmatched.get("tx_rate") or "—",
+                str(unmatched.get("conns", 0)),
+                top_ips,
+            ])
+        _table(console, [
+            t("col.section"), t("col.remarks"), t("col.node"), "Devices",
+            t("col.received"), t("col.sent"), t("col.inbound"), t("col.outbound"),
+            t("col.connections"), "Top",
+        ], rows, empty=t("empty.pw2_acl"))
+        return
+    if kind == "network_overview" and isinstance(data, dict):
+        lan = data.get("lan") or {}
+        dns = data.get("dns") or {}
+        ifaces = (data.get("interfaces") or {}).get("interfaces") or []
+        routes = (data.get("routes") or {}).get("routes") or []
+        _table(console, [t("col.item"), t("col.value")], [
+            ["LAN", lan.get("ipaddr") or "—"],
+            ["DNS", ", ".join(dns.get("servers") or []) or "—"],
+            [t("col.interface"), str(len(ifaces))],
+            ["Routes", str(len(routes))],
+        ])
+        return
+    if kind == "samples" and isinstance(data, dict):
+        items = data.get("items") or []
+        console.print(f"[accent]{data.get('source') or 'samples'}[/accent]  count={len(items)}  next_cursor={data.get('next_cursor') or '—'}")
+        for item in items[:50]:
+            if isinstance(item, dict) and item.get("msg"):
+                console.print(str(item["msg"]))
+            else:
+                console.print(json.dumps(item, ensure_ascii=False))
+        return
     if kind == "pw2_node" and isinstance(data, dict) and data.get("node"):
         from openwrt_cli.services.passwall2 import format_uci_value, uci_label
 

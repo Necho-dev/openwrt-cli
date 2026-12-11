@@ -5,6 +5,7 @@ import re
 import time
 from contextlib import nullcontext
 from datetime import datetime
+from enum import StrEnum
 from typing import Any
 
 from openwrt_cli.core.channels.uci import sections_of_type
@@ -14,6 +15,14 @@ from openwrt_cli.core.http_client import HTTPDevice
 from openwrt_cli.core.mac_vendor import lookup_enhanced
 from openwrt_cli.i18n import t
 from openwrt_cli.services.result import CommandResult
+
+
+class DHCPMode(StrEnum):
+    OFF = "off"
+    STATIC_ONLY = "static-only"
+
+
+_UCI_TRUE = {"1", "on", "true", "yes", "enabled"}
 
 
 def _lease_mac(value: str) -> str:
@@ -552,6 +561,33 @@ class NetworkService:
             })
         return CommandResult.ok_data({"interfaces": interfaces}, transport=self.device.transport, kind="interfaces")
 
+    def overview(self) -> CommandResult:
+        parts: list[CommandResult] = []
+        for fn in (self.interfaces, self.routes, self.dns, self.lan_show):
+            try:
+                parts.append(fn())
+            except (DeviceCommandError, CapabilityError) as e:
+                parts.append(CommandResult.fail(str(e), transport=self.device.transport))
+        data: dict[str, Any] = {}
+        warnings: list[str] = []
+        degraded = False
+        for result, key in zip(parts, ("interfaces", "routes", "dns", "lan"), strict=True):
+            warnings.extend(result.warnings or [])
+            if not result.ok:
+                data[key] = {"ok": False, "message": result.message}
+                degraded = True
+                continue
+            blob = result.data if isinstance(result.data, dict) else {"data": result.data}
+            data[key] = blob
+            degraded = degraded or result.degraded
+        return CommandResult.ok_data(
+            data,
+            transport=self.device.transport,
+            kind="network_overview",
+            warnings=warnings,
+            degraded=degraded,
+        )
+
     def _interface_dump(self) -> list[dict[str, Any]]:
         try:
             return (self.device.ubus.call("network.interface", "dump") or {}).get("interface") or []
@@ -677,6 +713,101 @@ class NetworkService:
             {"uci_config": values, "leases": leases},
             transport=self.device.transport,
             kind="dhcp",
+        )
+
+    def set_dhcp_mode(self, mode: DHCPMode) -> CommandResult:
+        """Change the dnsmasq LAN DHCPv4 mode while preserving DHCPv6 settings."""
+        mode = DHCPMode(mode)
+        device = self.device
+        http = device.transport == "http"
+        session = device.hold_session() if isinstance(device, HTTPDevice) else nullcontext()
+        with session:
+            config = device.uci.show("dhcp")
+            lan = [
+                (key, row) for key, row in sections_of_type(config, "dhcp")
+                if row.get("interface") == "lan"
+            ]
+            if len(lan) != 1:
+                return CommandResult.fail(t("err.dhcp_mode_lan"), transport=device.transport)
+            if any(row.get("maindhcp") in _UCI_TRUE for _, row in sections_of_type(config, "odhcpd")):
+                return CommandResult.fail(t("err.dhcp_mode_odhcpd"), transport=device.transport)
+            section, current = lan[0]
+            ignored = current.get("ignore") in _UCI_TRUE
+            if mode == DHCPMode.OFF:
+                values = {} if ignored else {"dhcpv4": "disabled"}
+            elif ignored and any(
+                current.get(key) not in {None, "", "disabled", "0"} for key in ("dhcpv6", "ra", "ndp")
+            ):
+                return CommandResult.fail(t("err.dhcp_mode_ipv6"), transport=device.transport)
+            else:
+                dynamic = current.get("dynamicdhcpv4", current.get("dynamicdhcp", "1"))
+                values = {}
+                if ignored:
+                    values["ignore"] = "0"
+                if current.get("dhcpv4") != "server":
+                    values["dhcpv4"] = "server"
+                if dynamic not in {"0", "false", "off", "no", "disabled"}:
+                    values["dynamicdhcpv4"] = "0"
+            values = {key: value for key, value in values.items() if current.get(key) != value}
+            if not values:
+                return self._dhcp_mode_result(mode, "unchanged")
+
+            if http:
+                pending = device.ubus.call("uci", "changes").get("changes")
+            else:
+                pending = device.shell.exec("uci changes dhcp", check=True).strip()
+            if pending:
+                return CommandResult.fail(t("err.static_lease_pending"), transport=device.transport)
+            try:
+                device.uci.set_values("dhcp", section, values)
+                self._verify_dhcp_mode(section, values)
+                if http:
+                    device.ubus.call("uci", "apply", {"rollback": True, "timeout": 60})
+                else:
+                    device.shell.exec("uci commit dhcp", check=True)
+            except DeviceCommandError as error:
+                try:
+                    if http:
+                        device.ubus.call("uci", "revert", {"config": "dhcp"})
+                    else:
+                        device.shell.exec("uci revert dhcp", check=True)
+                except (DeviceCommandError, DeviceConnectionError) as cleanup_error:
+                    raise DeviceCommandError(t("err.static_lease_cleanup", error=error, cleanup=cleanup_error)) from error
+                raise
+
+            if http:
+                self._verify_dhcp_mode(section, values)
+                device.ubus.call("uci", "confirm")
+            else:
+                try:
+                    device.shell.exec("/etc/init.d/dnsmasq reload", check=True)
+                except DeviceCommandError as error:
+                    try:
+                        previous = {key: current[key] for key in values if key in current}
+                        added = [key for key in values if key not in current]
+                        if previous:
+                            device.uci.set_values("dhcp", section, previous)
+                        if added:
+                            device.uci.delete("dhcp", section, options=added)
+                        device.shell.exec("uci commit dhcp", check=True)
+                        device.shell.exec("/etc/init.d/dnsmasq reload", check=True)
+                    except (DeviceCommandError, DeviceConnectionError) as rollback_error:
+                        raise DeviceCommandError(t("err.dhcp_mode_rollback", error=error, rollback=rollback_error)) from error
+                    raise DeviceCommandError(t("err.dhcp_mode_reverted", error=error)) from error
+                self._verify_dhcp_mode(section, values)
+            return self._dhcp_mode_result(mode, "updated")
+
+    def _verify_dhcp_mode(self, section: str, values: dict[str, str]) -> None:
+        actual = self.device.uci.show("dhcp").get(section, {})
+        if any(actual.get(key) != value for key, value in values.items()):
+            raise DeviceCommandError(t("err.dhcp_mode_verify"))
+
+    def _dhcp_mode_result(self, mode: DHCPMode, action: str) -> CommandResult:
+        return CommandResult.ok_data(
+            {"interface": "lan", "mode": mode.value, "action": action},
+            transport=self.device.transport,
+            kind="dhcp_mode",
+            message=t(f"msg.dhcp_mode_{action}", mode=mode.value),
         )
 
     def static_leases(self) -> CommandResult:

@@ -22,12 +22,14 @@ def test_write_tools_have_destructive_hint():
     assert set(tools) == {item.name for item in TOOLS}
     writes = {
         "network_set_hostname",
+        "network_set_dhcp_mode",
         "wifi_set",
         "lan_set",
         "network_reload",
         "system_hostname",
         "service_action",
         "passwall2_node_add",
+        "passwall2_forwarding_set",
         "backup_create",
         "user_key_add",
     }
@@ -296,3 +298,115 @@ def test_main_rejects_invalid_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 2
+
+
+def test_dhcp_mode_requires_one_use_confirmation_after_permission_check(tmp_path, monkeypatch):
+    pytest.importorskip("mcp")
+    import asyncio
+
+    from openwrt_cli.mcp import server
+    from openwrt_cli.services.result import CommandResult
+
+    cfg = normalize_config({
+        "active": "lab", "mcp": {"mode": "readwrite"},
+        "profiles": [
+            {"name": "lab", "host": "192.0.2.1"},
+            {"name": "other", "host": "192.0.2.1"},
+            {"name": "restricted", "host": "192.0.2.2", "mcp": {"mode": "readonly"}},
+        ],
+    })
+    path = tmp_path / "config.yaml"
+    manager = ConfigManager(str(path))
+    manager.save(cfg)
+    monkeypatch.setattr(server, "_session", McpSession(str(path)))
+    monkeypatch.setattr(server, "_dhcp_previews", {})
+    opened = []
+    writes = []
+
+    def open_fake(config):
+        opened.append(config["host"])
+        return type("FakeRouter", (), {"transport": "ssh"})()
+
+    def write_mode(_device, mode):
+        writes.append(mode)
+        return CommandResult.ok_data({"action": "updated"}, transport="ssh")
+
+    monkeypatch.setattr("openwrt_cli.mcp.session.open_connection", open_fake)
+    monkeypatch.setattr(server.handlers, "network_set_dhcp_mode", write_mode)
+
+    def call(profile="lab", mode="static-only", token=None):
+        return asyncio.run(server.network_set_dhcp_mode(server.DHCPMode(mode), token, profile))
+
+    assert call(profile="restricted")["error"] == "mcp_readonly"
+    preview = call()
+    assert preview["action"] == "confirmation_required"
+    assert preview["profile"] == "lab"
+    token = preview["confirmation_token"]
+    assert call(profile="other", token=token)["error"] == "confirmation_invalid"
+    assert call(mode="off", token=token)["error"] == "confirmation_invalid"
+    assert call(token="invalid")["error"] == "confirmation_invalid"
+    assert opened == writes == []
+
+    cfg["mcp"]["mode"] = "readonly"
+    manager.save(cfg)
+    assert call(token=token)["error"] == "mcp_readonly"
+    assert opened == writes == []
+    cfg["mcp"]["mode"] = "readwrite"
+    manager.save(cfg)
+
+    assert call(token=token)["action"] == "updated"
+    assert call(token=token)["error"] == "confirmation_invalid"
+    assert opened == ["192.0.2.1"]
+    assert writes == ["static-only"]
+    stale = call(mode="off")["confirmation_token"]
+    with server._dhcp_preview_lock:
+        target, _ = server._dhcp_previews[stale]
+        server._dhcp_previews[stale] = (target, 0)
+    assert call(mode="off", token=stale)["error"] == "confirmation_invalid"
+    assert writes == ["static-only"]
+
+
+def test_forwarding_mcp_permission_and_confirmation(tmp_path, monkeypatch):
+    pytest.importorskip("mcp")
+    import asyncio
+    from openwrt_cli.mcp import server
+    from openwrt_cli.services.result import CommandResult
+
+    cfg = normalize_config({
+        "active": "router", "mcp": {"mode": "readwrite"},
+        "profiles": [{"name": "router", "host": "192.0.2.1"},
+                     {"name": "restricted", "host": "192.0.2.2", "mcp": {"mode": "readonly"}}],
+    })
+    path = tmp_path / "cfg.yaml"
+    manager = ConfigManager(str(path))
+    manager.save(cfg)
+    monkeypatch.setattr(server, "_session", McpSession(str(path)))
+    monkeypatch.setattr(server, "_forwarding_previews", {})
+    monkeypatch.setattr("openwrt_cli.mcp.session.open_connection",
+                        lambda cfg: type("Router", (), {"transport": "http"})())
+    calls = []
+
+    def forwarding(_self, fields, *, apply=False, expected=None):
+        calls.append((fields, apply, expected))
+        return CommandResult.ok_data(
+            {"section": "fwd", "before": {"tcp_redir_ports": "80"}, "after": fields, "changed": True},
+            transport="http",
+        )
+
+    monkeypatch.setattr(server.PassWall2Service, "forwarding_set", forwarding)
+
+    def call(token=None, apply=True, profile="router"):
+        return asyncio.run(server.passwall2_forwarding_set({"tcp_redir_ports": "443"}, apply, token, profile))
+
+    assert call(profile="restricted")["error"] == "mcp_readonly"
+    assert not calls
+    token = call()["confirmation_token"]
+    assert call(token, apply=False)["error"] == "confirmation_invalid"
+    cfg["mcp"]["mode"] = "readonly"
+    manager.save(cfg)
+    assert call(token)["error"] == "mcp_readonly"
+    cfg["mcp"]["mode"] = "readwrite"
+    manager.save(cfg)
+    assert call(token)["ok"]
+    assert call(token)["error"] == "confirmation_invalid"
+    assert [entry[2] for entry in calls] == [None, ("fwd", {"tcp_redir_ports": "80"})]

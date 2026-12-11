@@ -116,3 +116,60 @@ def test_display_version_and_repo():
 def test_dual_rate_chart_widget():
     assert issubclass(DualRateChart, object)
     assert "Sparkline" in DualRateChart.DEFAULT_CSS or "dr-spark" in DualRateChart.DEFAULT_CSS
+
+
+def test_passwall2_tui_rule_shunt_and_acl_stats():
+    from io import StringIO
+    from rich.console import Console
+    from openwrt_cli.tui.screens.passwall2 import (
+        RuleFormModal,
+        ShuntFormModal,
+        _shunt_target_options,
+        format_acl_detail,
+        format_rule_detail,
+    )
+
+    assert "#pw2-rf-box" in RuleFormModal.CSS
+    assert "#pw2-sf-box" in ShuntFormModal.CSS
+    assert hasattr(OpenWrtTUI, "_on_pw2_rules")
+    assert hasattr(OpenWrtTUI, "_pw2_rule_form")
+    assert hasattr(OpenWrtTUI, "_pw2_shunt_form")
+    assert hasattr(OpenWrtTUI, "_pw2_rule_delete")
+
+    opts = _shunt_target_options(
+        [{"id": "n1", "remarks": "HK-10M"}, {"id": "shunt1", "remarks": "Self"}],
+        self_id="shunt1",
+        include_default=True,
+    )
+    vals = [v for _, v in opts]
+    assert "_direct" in vals and "_blackhole" in vals and "_default" in vals
+    assert "n1" in vals and "shunt1" not in vals
+
+    buf = StringIO()
+    con = Console(file=buf, force_terminal=False, width=120)
+    con.print(format_rule_detail({"id": "DirectOSS", "remarks": "DirectOSS", "network": "tcp,udp", "domain_list": "full:a.oss.com"}))
+    rule_out = buf.getvalue()
+    assert "DirectOSS" in rule_out
+    assert "full:a.oss.com" in rule_out
+    assert "Del" in rule_out
+
+    buf2 = StringIO()
+    con2 = Console(file=buf2, force_terminal=False, width=120)
+    con2.print(format_acl_detail(
+        {"id": "cfgacl1", "remarks": "RPA-181", "enabled": True, "sources": ["192.168.9.181-192.168.9.185"]},
+        stats={
+            "device_count": 5,
+            "conns": 42,
+            "tcp": 38,
+            "udp": 4,
+            "rx_human": "12.34 GB",
+            "tx_human": "5.67 GB",
+            "rx_rate": "8.50 Mbps",
+            "tx_rate": "3.20 Mbps",
+            "top_devices": [{"ip": "192.168.9.182", "hostname": "RV0022", "rx_rate": "4.00 Mbps", "tx_rate": "2.00 Mbps", "conns": 20}],
+        },
+    ))
+    acl_out = buf2.getvalue()
+    assert "12.34 GB" in acl_out
+    assert "192.168.9.182" in acl_out
+    assert "RV0022" in acl_out

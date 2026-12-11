@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import functools
 import re
+import secrets
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -21,6 +23,8 @@ from openwrt_cli.mcp.audit import CallMetadata, current_call, observe_target
 from openwrt_cli.mcp.guard import TOOLS, WRITE_TOOLS, check_call
 from openwrt_cli.mcp.payload import cap_payload, to_payload
 from openwrt_cli.mcp.session import McpSession
+from openwrt_cli.services.network import DHCPMode
+from openwrt_cli.services.passwall2 import PassWall2Service
 from openwrt_cli.services.result import CommandResult
 from openwrt_cli.services.runtime_logs import RuntimeLog, retention_settings
 
@@ -28,6 +32,14 @@ _READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 _WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 _TIMEOUT = 60.0
 _PING_TIMEOUT = 30.0
+_DHCP_CONFIRM_TTL = 300
+_DHCP_PREVIEW_LIMIT = 128
+_dhcp_previews: dict[str, tuple[tuple, float]] = {}
+_dhcp_preview_lock = threading.Lock()
+_FORWARDING_TTL = 300
+_FORWARDING_PREVIEW_LIMIT = 128
+_forwarding_previews: dict[str, tuple[tuple, tuple[str, dict[str, str]], float]] = {}
+_forwarding_preview_lock = threading.Lock()
 
 _session = McpSession()
 _runtime_log: RuntimeLog | None = None
@@ -193,6 +205,48 @@ async def network_static_leases(profile: str | None = None) -> dict:
     return await _thread("network.static_leases", handlers.network_static_leases, profile=profile)
 
 
+def _confirm_dhcp_mode(profile: str, cfg: dict, mode: DHCPMode, token: str | None) -> CommandResult | None:
+    target = (profile, mode, *(cfg.get(key) for key in ("host", "port", "transport", "scheme", "user")))
+    with _dhcp_preview_lock:
+        now = time.monotonic()
+        for expired in [key for key, (_, expiry) in _dhcp_previews.items() if expiry <= now]:
+            del _dhcp_previews[expired]
+        if token is not None:
+            preview = _dhcp_previews.get(token)
+            if preview is None or preview[0] != target:
+                return CommandResult.fail(
+                    t("err.mcp_dhcp_confirmation"), data={"error": "confirmation_invalid"},
+                )
+            del _dhcp_previews[token]
+            return None
+        if len(_dhcp_previews) >= _DHCP_PREVIEW_LIMIT:
+            del _dhcp_previews[next(iter(_dhcp_previews))]
+        token = secrets.token_urlsafe(24)
+        _dhcp_previews[token] = (target, now + _DHCP_CONFIRM_TTL)
+    return CommandResult.ok_data(
+        {"action": "confirmation_required", "interface": "lan", "mode": mode.value,
+         "confirmation_token": token, "expires_in_seconds": _DHCP_CONFIRM_TTL},
+        transport="", kind="dhcp_mode", message=t("confirm.dhcp_mode", mode=mode.value),
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe()
+async def network_set_dhcp_mode(
+    mode: DHCPMode, confirmation_token: str | None = None, profile: str | None = None,
+) -> dict:
+    """Set LAN DHCPv4 to static-only or off. Both calls require readwrite. Omit confirmation_token
+    to preview without connecting to the router. Show the profile, mode and DNS interruption risk,
+    then obtain explicit user confirmation after the preview. Call again with the same profile,
+    mode and the one-use confirmation_token within five minutes. Pass profile for this call only.
+    """
+    return await asyncio.to_thread(
+        _session.invoke, "network.set_dhcp_mode", lambda device: handlers.network_set_dhcp_mode(device, mode),
+        profile=profile,
+        before_connect=lambda resolved, cfg: _confirm_dhcp_mode(resolved, cfg, mode, confirmation_token),
+    )
+
+
 @mcp.tool(annotations=_WRITE)
 @_safe()
 async def network_set_static_lease(mac: str, ip: str, hostname: str, profile: str | None = None) -> dict:
@@ -296,6 +350,45 @@ async def passwall2_acl_show(acl_id: str, profile: str | None = None) -> dict:
 
 @mcp.tool(annotations=_READ)
 @_safe()
+async def passwall2_acl_log(
+    acl_id: str,
+    tail: int = 80,
+    since: str | None = None,
+    until: str | None = None,
+    grep: str | None = None,
+    profile: str | None = None,
+) -> dict:
+    """Read one PassWall2 ACL routing log with optional tail, since/until, and case-insensitive grep filter. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread(
+        "passwall2.acl_log",
+        lambda c: handlers.passwall2_acl_log(c, acl_id, tail=tail, since=since, until=until, grep=grep),
+        profile=profile,
+    )
+
+
+@mcp.tool(annotations=_READ)
+@_safe()
+async def passwall2_acl_stats(top: int = 5, profile: str | None = None) -> dict:
+    """Aggregate Bandix/neighbor traffic, live rates, connections, and top devices grouped by PassWall2 ACL. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread("passwall2.acl_stats", lambda c: handlers.passwall2_acl_stats(c, top=top), profile=profile)
+
+
+@mcp.tool(annotations=_READ)
+@_safe()
+async def passwall2_rules(profile: str | None = None) -> dict:
+    """List PassWall2 global geo rules and shunt_rules sections. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread("passwall2.rules", handlers.passwall2_rules, profile=profile)
+
+
+@mcp.tool(annotations=_READ)
+@_safe()
+async def passwall2_rule_show(rule_id: str, profile: str | None = None) -> dict:
+    """Show one PassWall2 shunt_rules section including full domain_list and ip_list. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread("passwall2.rule_show", lambda c: handlers.passwall2_rule_show(c, rule_id), profile=profile)
+
+
+@mcp.tool(annotations=_READ)
+@_safe()
 async def passwall2_logs(tail: int = 80, since: str | None = None, until: str | None = None, profile: str | None = None) -> dict:
     """PassWall2 runtime log (tail / since / until). Pass profile to use that saved profile for this call only; omit it to use the active profile."""
     return await _thread("passwall2.logs", lambda c: handlers.passwall2_logs(c, tail=tail, since=since, until=until), profile=profile)
@@ -390,6 +483,59 @@ async def passwall2_node_delete(node_id: str, apply: bool = False, force: bool =
 
 @mcp.tool(annotations=_WRITE)
 @_safe()
+async def passwall2_forwarding_set(
+    fields: dict[str, str], apply: bool = False,
+    confirmation_token: str | None = None, profile: str | None = None,
+) -> dict:
+    """Change global TCP/UDP port lists. Supported fields: tcp_no_redir_ports, udp_no_redir_ports,
+    tcp_redir_ports, udp_redir_ports. Both calls require readwrite. Omit confirmation_token to
+    preview actual values. Show the user the change and restart impact, then call again with the
+    same profile, fields and apply plus the one-use token within five minutes. apply restarts
+    PassWall2 once after verifying a changed configuration was saved. Pass profile for this call only.
+    """
+    target: tuple = ()
+    expected: tuple[str, dict[str, str]] | None = None
+
+    def prepare(resolved: str, cfg: dict) -> CommandResult | None:
+        nonlocal target, expected
+        target = (resolved, tuple(sorted(fields.items())), apply,
+                  *(cfg.get(key) for key in ("host", "port", "transport", "scheme", "user", "identity_file")))
+        if confirmation_token is None:
+            return None
+        with _forwarding_preview_lock:
+            preview = _forwarding_previews.get(confirmation_token)
+            if preview is not None and preview[0] == target and preview[2] > time.monotonic():
+                _, expected, _ = _forwarding_previews.pop(confirmation_token)
+                return None
+        return CommandResult.fail(
+            "Invalid or expired PassWall2 forwarding confirmation. Preview again.",
+            data={"error": "confirmation_invalid"},
+        )
+
+    def update(device) -> CommandResult:
+        result = PassWall2Service(device).forwarding_set(fields, apply=apply, expected=expected)
+        if expected is not None or not result.ok or not result.data["changed"]:
+            return result
+        token = secrets.token_urlsafe(24)
+        before = (result.data["section"], result.data["before"])
+        with _forwarding_preview_lock:
+            now = time.monotonic()
+            for key in [key for key, entry in _forwarding_previews.items() if entry[2] <= now]:
+                del _forwarding_previews[key]
+            if len(_forwarding_previews) >= _FORWARDING_PREVIEW_LIMIT:
+                del _forwarding_previews[next(iter(_forwarding_previews))]
+            _forwarding_previews[token] = (target, before, now + _FORWARDING_TTL)
+        result.data.update(action="confirmation_required", confirmation_token=token,
+                           expires_in_seconds=_FORWARDING_TTL)
+        return result
+
+    return await asyncio.to_thread(
+        _session.invoke, "passwall2.forwarding_set", update, profile=profile, before_connect=prepare,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe()
 async def passwall2_acl_add(fields: dict | None = None, apply: bool = False, profile: str | None = None) -> dict:
     """Create a PassWall2 ACL rule. Requires readwrite. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
     return await _thread("passwall2.acl_add", lambda c: handlers.passwall2_acl_add(c, fields=fields, apply=apply), profile=profile)
@@ -421,6 +567,147 @@ async def passwall2_acl_source_add(acl_id: str, sources: list[str] | str, apply:
 async def passwall2_acl_source_remove(acl_id: str, sources: list[str] | str, apply: bool = False, profile: str | None = None) -> dict:
     """Remove Source items from an ACL. Requires readwrite. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
     return await _thread("passwall2.acl_source_remove", lambda c: handlers.passwall2_acl_source_remove(c, acl_id, sources, apply=apply), profile=profile)
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe()
+async def passwall2_rule_add(
+    fields: dict | None = None,
+    name: str | None = None,
+    apply: bool = False,
+    profile: str | None = None,
+) -> dict:
+    """Create a PassWall2 shunt_rules section (remarks, network, domain_list, ip_list). Optional UCI section name (e.g. DirectOSS). Requires readwrite. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread(
+        "passwall2.rule_add",
+        lambda c: handlers.passwall2_rule_add(c, fields=fields, name=name, apply=apply),
+        profile=profile,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe()
+async def passwall2_rule_set(
+    rule_id: str,
+    fields: dict | None = None,
+    unset: list[str] | None = None,
+    apply: bool = False,
+    profile: str | None = None,
+) -> dict:
+    """Patch a PassWall2 shunt_rules section. Requires readwrite. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread(
+        "passwall2.rule_set",
+        lambda c: handlers.passwall2_rule_set(c, rule_id, fields=fields, unset=unset, apply=apply),
+        profile=profile,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe()
+async def passwall2_rule_delete(
+    rule_id: str,
+    apply: bool = False,
+    force: bool = False,
+    profile: str | None = None,
+) -> dict:
+    """Delete a PassWall2 shunt_rules section. force clears references in _shunt nodes first. Requires readwrite. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread(
+        "passwall2.rule_delete",
+        lambda c: handlers.passwall2_rule_delete(c, rule_id, apply=apply, force=force),
+        profile=profile,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe()
+async def passwall2_rule_domain_add(
+    rule_id: str,
+    domains: list[str] | str,
+    apply: bool = False,
+    profile: str | None = None,
+) -> dict:
+    """Append domain entries to a PassWall2 shunt_rules domain_list. Requires readwrite. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread(
+        "passwall2.rule_domain_add",
+        lambda c: handlers.passwall2_rule_domain_add(c, rule_id, domains, apply=apply),
+        profile=profile,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe()
+async def passwall2_rule_domain_remove(
+    rule_id: str,
+    domains: list[str] | str,
+    apply: bool = False,
+    profile: str | None = None,
+) -> dict:
+    """Remove domain entries from a PassWall2 shunt_rules domain_list. Requires readwrite. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread(
+        "passwall2.rule_domain_remove",
+        lambda c: handlers.passwall2_rule_domain_remove(c, rule_id, domains, apply=apply),
+        profile=profile,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe()
+async def passwall2_shunt_create(
+    remarks: str,
+    default_node: str,
+    rules: dict[str, str] | None = None,
+    type_name: str = "sing-box",
+    group: str | None = None,
+    dry_run: bool = False,
+    apply: bool = False,
+    profile: str | None = None,
+) -> dict:
+    """Create a PassWall2 _shunt node (sing-box or Xray) with validated rule_id->target bindings and default_node. Set dry_run=true to preview UCI without writing. Requires readwrite. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread(
+        "passwall2.shunt_create",
+        lambda c: handlers.passwall2_shunt_create(
+            c,
+            remarks=remarks,
+            default_node=default_node,
+            rules=rules,
+            type_name=type_name,
+            group=group,
+            dry_run=dry_run,
+            apply=apply,
+        ),
+        profile=profile,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+@_safe()
+async def passwall2_shunt_set(
+    node_id: str,
+    remarks: str | None = None,
+    default_node: str | None = None,
+    rules: dict[str, str] | None = None,
+    unset_rules: list[str] | None = None,
+    group: str | None = None,
+    dry_run: bool = False,
+    apply: bool = False,
+    profile: str | None = None,
+) -> dict:
+    """Update a PassWall2 _shunt node's default_node, remarks, or rule bindings. Set dry_run=true to preview UCI diff without writing. Requires readwrite. Pass profile to use that saved profile for this call only; omit it to use the active profile."""
+    return await _thread(
+        "passwall2.shunt_set",
+        lambda c: handlers.passwall2_shunt_set(
+            c,
+            node_id,
+            remarks=remarks,
+            default_node=default_node,
+            rules=rules,
+            unset_rules=unset_rules,
+            group=group,
+            dry_run=dry_run,
+            apply=apply,
+        ),
+        profile=profile,
+    )
 
 
 @mcp.tool(annotations=_WRITE)

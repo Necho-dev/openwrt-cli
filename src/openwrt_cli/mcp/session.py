@@ -73,6 +73,7 @@ class McpSession:
         *,
         profile: str | None = None,
         local: bool = False,
+        before_connect: Callable[[str, dict], CommandResult | None] | None = None,
     ) -> dict[str, Any]:
         cfg = self._mgr.load() if local else self.load_cfg()
         requested = (profile or "").strip()
@@ -108,6 +109,10 @@ class McpSession:
                 data={"error": "mcp_mode_invalid", "mode": e.mode},
             )
             return finish(cap_payload(to_payload(fail)))
+        if before_connect is not None:
+            early = before_connect(resolved, trial)
+            if early is not None:
+                return finish(cap_payload(to_payload(early)))
         client: DeviceClient | None = None
         try:
             if local:

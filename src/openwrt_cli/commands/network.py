@@ -8,7 +8,7 @@ import typer
 
 from openwrt_cli.commands.common import FormatOpt, YesOpt, apply_opts, get_app, run_service
 from openwrt_cli.i18n import _, t
-from openwrt_cli.services.network import NetworkService
+from openwrt_cli.services.network import DHCPMode, NetworkService
 from openwrt_cli.services.system import parse_log_time
 from openwrt_cli.ui.confirm import require_confirm
 
@@ -41,6 +41,11 @@ def _looks_like_mac(value: str) -> bool:
     return bool(_MAC_RE.match(value.strip()))
 
 
+@network_app.command("overview", help=_("help.net.overview"))
+def network_overview(ctx: typer.Context, format: FormatOpt = None, yes: YesOpt = False):
+    run_service(_svc(ctx, format, yes), lambda d: NetworkService(d).overview())
+
+
 @network_app.command("interfaces", help=_("help.net.interfaces"))
 def network_interfaces(
     ctx: typer.Context,
@@ -69,6 +74,18 @@ def network_dns(ctx: typer.Context, format: FormatOpt = None, yes: YesOpt = Fals
 @network_app.command("dhcp")
 def network_dhcp(ctx: typer.Context, format: FormatOpt = None, yes: YesOpt = False):
     run_service(_svc(ctx, format, yes), lambda d: NetworkService(d).dhcp())
+
+
+@network_app.command("set-dhcp-mode", help=_("help.net.set_dhcp_mode"))
+def network_set_dhcp_mode(
+    ctx: typer.Context,
+    mode: DHCPMode = typer.Argument(...),
+    format: FormatOpt = None,
+    yes: YesOpt = False,
+):
+    app = _svc(ctx, format, yes)
+    require_confirm(app.yes, t("confirm.dhcp_mode", mode=mode.value), fmt=app.format)
+    run_service(app, lambda d: NetworkService(d).set_dhcp_mode(mode))
 
 
 @network_app.command("leases")

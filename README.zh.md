@@ -182,6 +182,7 @@ openwrt network routes
 openwrt network rules
 openwrt network neighbors          # IPv4 邻居；有 Bandix 时叠加设备速率
 openwrt network set-hostname --mac aa:bb:cc:dd:ee:ff --name phone --yes
+openwrt network dhcp
 openwrt network leases
 openwrt network static-leases
 openwrt network set-static-lease --mac 02:11:22:33:44:55 --ip 192.168.1.50 --hostname printer
@@ -192,7 +193,7 @@ openwrt network lan show
 openwrt network reload --yes
 ```
 
-`network leases` 查看活动租约，`network static-leases` 查看已配置的静态租约。`set-static-lease` 检查两类租约是否有冲突，再按 MAC 应用 IPv4 地址预留。静态租约命令支持 LuCI HTTP(S) 和 SSH。
+`network leases` 查看活动租约，`network static-leases` 查看已配置的静态租约。`set-static-lease` 检查两类租约是否有冲突，再按 MAC 应用 IPv4 地址预留。静态租约命令支持 LuCI HTTP(S) 和 SSH。`network set-dhcp-mode static-only` 打开 LAN DHCPv4，仅向已登记的设备发放租约，不开放动态地址池。`network set-dhcp-mode off` 关闭 LAN DHCPv4，保留已有绑定和 IPv6 设置。如果 dnsmasq 启用了 `/etc/ethers` 导入，该文件中的条目也视为静态租约。
 
 `qos` 读的是 OpenWrt SQM / `tc`（`luci-app-sqm`），不是 Bandix 每设备限速。
 

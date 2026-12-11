@@ -39,7 +39,7 @@ from openwrt_cli.commands.wizard_cmd import (
 )
 from openwrt_cli.commands.common import fail, get_app, refuse_interactive
 from openwrt_cli.context import AppContext
-from openwrt_cli.core.config import MASKED_SECRET, ConfigManager, ProfileError, persist_connection_overlay
+from openwrt_cli.core.config import MASKED_SECRET, ConfigManager, ProfileError, connection_for, persist_connection_overlay
 from openwrt_cli.services.result import CommandResult
 from openwrt_cli.ui.console import get_console
 from openwrt_cli.ui.render import emit
@@ -51,15 +51,17 @@ _FLAG_OPTS = {
 _FORMAT_VALUES = {"text", "json", "compact"}
 _VALUE_OPTS = {
     "-H", "--host", "-u", "--user", "-p", "--port", "-i", "--identity-file",
-    "--password", "--config", "--format", "-L", "--language",
+    "--password", "--config", "--format", "-L", "--language", "--profile",
 }
 _CONNECT_FLAGS = {"--https", "--http", "--ssh"}
 _CONNECT_VALUES = {
     "-H", "--host", "-u", "--user", "-p", "--port", "-i", "--identity-file", "--password",
 }
+_PROFILE_VALUES = {"--profile"}
 # These commands own connection flags. Hoisting them would hide a rejected `config set -H`
 # inside the root overlay, and would steal `profiles add -H` from the subcommand.
 _LOCAL_CONNECT_COMMANDS = {"profiles", "config"}
+_LOCAL_PROFILE_COMMANDS = {"profiles", "config", "sample"}
 
 
 def _leading_command(argv: list[str]) -> str | None:
@@ -88,7 +90,9 @@ def _leading_command(argv: list[str]) -> str | None:
 def hoist_global_options(argv: list[str]) -> list[str]:
     flags: list[str] = []
     rest: list[str] = []
-    keep_connect = _leading_command(argv) in _LOCAL_CONNECT_COMMANDS
+    lead = _leading_command(argv)
+    keep_connect = lead in _LOCAL_CONNECT_COMMANDS
+    keep_profile = lead in _LOCAL_PROFILE_COMMANDS
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -100,7 +104,7 @@ def hoist_global_options(argv: list[str]) -> list[str]:
             rest.append(tok)
             i += 1
             continue
-        if keep_connect and name in _CONNECT_VALUES:
+        if (keep_connect and name in _CONNECT_VALUES) or (keep_profile and name in _PROFILE_VALUES):
             if "=" in tok:
                 rest.append(tok)
                 i += 1
@@ -272,6 +276,7 @@ def root(
     ssh: Annotated[bool, typer.Option("--ssh", help=_("help.opt.ssh"))] = False,
     http: Annotated[bool, typer.Option("--http", help=_("help.opt.http"))] = False,
     https: Annotated[bool, typer.Option("--https", help=_("help.opt.https"))] = False,
+    profile: Annotated[str | None, typer.Option("--profile", help=_("help.opt.profile"))] = None,
     config: Annotated[str | None, typer.Option("--config", help=_("help.opt.config"))] = None,
     language: Annotated[str | None, typer.Option("-L", "--language", help=_("help.opt.language"))] = None,
     format: Annotated[str, typer.Option("-f", "--format", help=_("help.opt.format"))] = "text",
@@ -296,6 +301,12 @@ def root(
     cfg = mgr.load(migrate=True)
     if mgr.migration_warning:
         typer.echo(t("warn.config_migration", path=mgr.config_path, error=mgr.migration_warning), err=True)
+    if profile:
+        try:
+            cfg = connection_for(cfg, profile)
+        except ProfileError:
+            tmp_ctx = AppContext(cfg=cfg, format=format, yes=yes, console=get_console())  # type: ignore[arg-type]
+            fail(tmp_ctx, t("err.profile_missing", name=profile), error="profile_missing", exit_code=2)
     cfg["_config_path"] = mgr.config_path
     if language:
         resolved = normalize_language(language)

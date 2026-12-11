@@ -174,6 +174,44 @@ class FakeDevice:
         return self._luci.get(action, "")
 
 
+def test_global_forwarding_preview_stale_write_and_one_restart(monkeypatch):
+    dev = FakeDevice({"fwd": {".type": "global_forwarding", "udp_no_redir_ports": "31116,31117",
+                              "tcp_redir_ports": "1:65535", "prefer_nft": "1"}})
+    svc = PassWall2Service(dev)
+    restarts = []
+    monkeypatch.setattr(svc, "_apply", lambda: (restarts.append(True) or True, None))
+    fields = {"udp_no_redir_ports": "31116,31117,123", "tcp_redir_ports": "80,443,1000-1010"}
+    preview = svc.forwarding_set(fields, apply=True)
+    assert preview.data["after"]["tcp_redir_ports"] == "80,443,1000:1010"
+    assert not preview.data["committed"] and not restarts
+    assert dev.uci.values["fwd"]["udp_no_redir_ports"] == "31116,31117"
+    snapshot = preview.data["section"], preview.data["before"]
+    dev.uci.values["fwd"]["tcp_redir_ports"] = "80"
+    assert svc.forwarding_set(fields, apply=True, expected=snapshot).data["error"] == "pw2_forwarding_stale"
+    dev.uci.values["fwd"]["tcp_redir_ports"] = "1:65535"
+    result = svc.forwarding_set(fields, apply=True, expected=snapshot)
+    assert result.ok and result.data["committed"] and result.data["applied"]
+    assert restarts == [True]
+    assert dev.uci.values["fwd"]["prefer_nft"] == "1"
+    unchanged = svc.forwarding_set(fields)
+    result = svc.forwarding_set(fields, apply=True, expected=("fwd", unchanged.data["before"]))
+    assert not result.data["changed"] and not result.data["restart_attempted"]
+    assert restarts == [True]
+    assert not svc.forwarding_set({"tcp_no_redir_ports": "123,0"}).ok
+    assert not svc.forwarding_set({"prefer_nft": "0"}).ok
+
+
+def test_global_forwarding_restart_failure_reports_saved_config(monkeypatch):
+    dev = FakeDevice({"fwd": {".type": "global_forwarding", "udp_redir_ports": "1:65535"}})
+    svc = PassWall2Service(dev)
+    monkeypatch.setattr(svc, "_apply", lambda: (False, "restart unavailable"))
+    result = svc.forwarding_set({"udp_redir_ports": "53"}, apply=True,
+                                expected=("fwd", {"udp_redir_ports": "1:65535"}))
+    assert not result.ok and result.data["error"] == "pw2_forwarding_restart"
+    assert result.data["committed"] and result.data["restart_attempted"] and not result.data["applied"]
+    assert dev.uci.values["fwd"]["udp_redir_ports"] == "53"
+
+
 class FakeFs:
     def __init__(self, files=None):
         self.files = files or {}

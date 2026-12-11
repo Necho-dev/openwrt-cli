@@ -43,6 +43,8 @@ from openwrt_cli.tui.screens.passwall2 import (
     AclLogModal,
     NodeFormModal,
     PassWall2Pane,
+    RuleFormModal,
+    ShuntFormModal,
     acl_row,
     format_acl_detail,
     format_node_detail,
@@ -973,6 +975,7 @@ class OpenWrtTUI(App):
         self._pw2_sub_by_id: dict[str, dict] = {}
         self._pw2_acl_rows: list[tuple] = []
         self._pw2_acl_by_id: dict[str, dict] = {}
+        self._pw2_acl_stats_by_id: dict[str, dict] = {}
         self._pw2_rule_rows: list[tuple] = []
         self._pw2_rule_by_id: dict[str, dict] = {}
         self._pw2_focus_node = ""
@@ -1742,6 +1745,9 @@ class OpenWrtTUI(App):
         if self._pane == "passwall2" and action == "restart":
             await self._pw2_ask_apply(after_save=False)
             return
+        if action == "start" and self._on_pw2_nodes():
+            await self._pw2_shunt_form()
+            return
         await self._svc_confirm_action(action)
 
     @work(thread=True, exclusive=True, group="svc-show")
@@ -2376,10 +2382,18 @@ class OpenWrtTUI(App):
             return False
         return not self._typing_filter()
 
+    def _on_pw2_rules(self) -> bool:
+        if self._pane != "passwall2" or not self._pw2 or self._pw2_sub != "pw2-rules":
+            return False
+        return not self._typing_filter()
+
     @work
     async def action_pw2_node_add(self) -> None:
         if self._on_pw2_acl():
             await self._pw2_acl_form()
+            return
+        if self._on_pw2_rules():
+            await self._pw2_rule_form()
             return
         if not self._on_pw2_nodes():
             return
@@ -2395,6 +2409,9 @@ class OpenWrtTUI(App):
             return
         if self._on_pw2_acl():
             await self._pw2_acl_form(self._selected_pw2_id("pw2-acl-table") or self._pw2_focus_acl)
+            return
+        if self._on_pw2_rules():
+            await self._pw2_rule_form(self._selected_pw2_id("pw2-rule-table") or self._pw2_focus_rule)
             return
         await self._svc_confirm_action("enable")
 
@@ -2415,7 +2432,51 @@ class OpenWrtTUI(App):
         if node_id and not node:
             self.notify(t("msg.pw2_pick_node"), severity="warning")
             return
+        if node and str(node.get("protocol") or "") == "_shunt":
+            await self._pw2_shunt_form(node_id)
+            return
         ok = await self.push_screen_wait(NodeFormModal(self.device, node))
+        if not ok:
+            return
+        self._pw2_reload()
+        await self._pw2_ask_apply()
+
+    async def _pw2_shunt_form(self, node_id: str = "") -> None:
+        from openwrt_cli.services.passwall2 import PassWall2Service
+
+        node = self._pw2_node_by_id.get(node_id) if node_id else None
+        if node_id and not node:
+            self.notify(t("msg.pw2_pick_node"), severity="warning")
+            return
+        nodes = list(self._pw2_nodes)
+        if not nodes:
+            try:
+                listed = PassWall2Service(self.device).nodes(measure=False)
+                nodes = list((listed.data or {}).get("nodes") or [])
+                self._pw2_nodes = nodes
+                self._pw2_node_by_id = {str(n.get("id")): n for n in nodes if n.get("id")}
+            except Exception:
+                nodes = []
+        rules = list(self._pw2_rule_by_id.values())
+        if not rules:
+            try:
+                rdata = PassWall2Service(self.device).rules().data or {}
+                rules = list(rdata.get("shunt_rules") or [])
+                self._pw2_rule_by_id = {str(r.get("id")): r for r in rules if r.get("id")}
+            except Exception:
+                rules = []
+        ok = await self.push_screen_wait(ShuntFormModal(self.device, node, nodes=nodes, rules=rules))
+        if not ok:
+            return
+        self._pw2_reload()
+        await self._pw2_ask_apply()
+
+    async def _pw2_rule_form(self, rule_id: str = "") -> None:
+        rule = self._pw2_rule_by_id.get(rule_id) if rule_id else None
+        if rule_id and not rule:
+            self.notify(t("msg.pw2_pick_rule"), severity="warning")
+            return
+        ok = await self.push_screen_wait(RuleFormModal(self.device, rule))
         if not ok:
             return
         self._pw2_reload()
@@ -2448,6 +2509,9 @@ class OpenWrtTUI(App):
         if self._on_pw2_acl():
             await self._pw2_acl_delete()
             return
+        if self._on_pw2_rules():
+            await self._pw2_rule_delete()
+            return
         if not self._on_pw2_nodes():
             return
         nid = self._selected_pw2_id("pw2-node-table") or self._pw2_focus_node
@@ -2474,6 +2538,19 @@ class OpenWrtTUI(App):
         if not ok:
             return
         self._pw2_delete_acl(aid)
+
+    async def _pw2_rule_delete(self) -> None:
+        rid = self._selected_pw2_id("pw2-rule-table") or self._pw2_focus_rule
+        item = self._pw2_rule_by_id.get(rid)
+        if not item:
+            self.notify(t("msg.pw2_pick_rule"), severity="warning")
+            return
+        ok = await self.push_screen_wait(
+            ConfirmModal(t("confirm.pw2_rule_delete_tui", name=item.get("remarks") or rid, id=rid))
+        )
+        if not ok:
+            return
+        self._pw2_delete_rule(rid, str(item.get("remarks") or rid), force=False)
 
     async def _pw2_ask_apply(self, *, after_save: bool = True) -> None:
         ok = await self.push_screen_wait(ConfirmModal(t("confirm.pw2_apply")))
@@ -2556,6 +2633,38 @@ class OpenWrtTUI(App):
         if ok:
             self._pw2_delete_node(node_id, remarks, force=True)
 
+    @work(thread=True, exclusive=True, group="pw2-write")
+    def _pw2_delete_rule(self, rule_id: str, remarks: str, force: bool) -> None:
+        from openwrt_cli.services.passwall2 import PassWall2Service
+
+        try:
+            result = PassWall2Service(self.device).rule_delete(rule_id, force=force)
+        except Exception as e:
+            self.call_from_thread(self.notify, str(e), severity="error")
+            return
+        data = result.data or {}
+        if not result.ok and data.get("error") == "pw2_rule_in_use" and not force:
+            refs = ", ".join(data.get("refs") or [])
+            self.call_from_thread(self._pw2_confirm_force_rule_delete, rule_id, remarks, refs)
+            return
+        if not result.ok:
+            self.call_from_thread(self.notify, result.message or t("err.pw2_rule_invalid", error=""), severity="error")
+            return
+        self.call_from_thread(self.notify, result.message or t("msg.pw2_rule_deleted"))
+        self.call_from_thread(self._pw2_reload)
+        self.call_from_thread(self._pw2_ask_apply_later)
+
+    def _pw2_confirm_force_rule_delete(self, rule_id: str, remarks: str, refs: str) -> None:
+        self._pw2_ask_force_rule_delete(rule_id, remarks, refs)
+
+    @work
+    async def _pw2_ask_force_rule_delete(self, rule_id: str, remarks: str, refs: str) -> None:
+        ok = await self.push_screen_wait(
+            ConfirmModal(t("confirm.pw2_rule_in_use", name=remarks, refs=refs))
+        )
+        if ok:
+            self._pw2_delete_rule(rule_id, remarks, force=True)
+
     def action_pw2_acl_log(self) -> None:
         if self._pane != "passwall2" or self._pw2_sub != "pw2-acl":
             return
@@ -2577,7 +2686,9 @@ class OpenWrtTUI(App):
         self.query_one("#pw2-node-detail", Static).update(format_node_detail(self._pw2_node_by_id.get(nid)))
 
     def _paint_pw2_acl_detail(self, aid: str) -> None:
-        self.query_one("#pw2-acl-detail", Static).update(format_acl_detail(self._pw2_acl_by_id.get(aid)))
+        self.query_one("#pw2-acl-detail", Static).update(
+            format_acl_detail(self._pw2_acl_by_id.get(aid), stats=self._pw2_acl_stats_by_id.get(aid))
+        )
 
     def _paint_pw2_sub_detail(self, sid: str) -> None:
         self.query_one("#pw2-sub-detail", Static).update(format_subscribe_detail(self._pw2_sub_by_id.get(sid)))
@@ -2705,14 +2816,27 @@ class OpenWrtTUI(App):
         from openwrt_cli.services.passwall2 import PassWall2Service
 
         try:
-            data = PassWall2Service(self.device).acl().data or {}
+            svc = PassWall2Service(self.device)
+            data = svc.acl().data or {}
         except Exception as e:
             self.call_from_thread(self._toast, str(e), "error")
             return
-        self.call_from_thread(self._apply_pw2_acl, data.get("acl") or [])
+        stats_by_id: dict[str, dict] = {}
+        try:
+            stats = svc.acl_stats(top=5)
+            if stats.ok and isinstance(stats.data, dict):
+                stats_by_id = {
+                    str(item.get("id")): item
+                    for item in (stats.data.get("acls") or [])
+                    if item.get("id")
+                }
+        except Exception:
+            stats_by_id = {}
+        self.call_from_thread(self._apply_pw2_acl, data.get("acl") or [], stats_by_id)
 
-    def _apply_pw2_acl(self, rows: list[dict]) -> None:
+    def _apply_pw2_acl(self, rows: list[dict], stats_by_id: dict[str, dict] | None = None) -> None:
         self._pw2_acl_by_id = {str(a.get("id")): a for a in rows if a.get("id")}
+        self._pw2_acl_stats_by_id = dict(stats_by_id or {})
         self._pw2_acl_rows = [acl_row(a) for a in rows]
         self._paint_table("pw2-acl-table", self._pw2_acl_rows)
         aid = self._pw2_focus_acl or (rows[0].get("id") if rows else "")

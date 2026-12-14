@@ -8,10 +8,14 @@ import sys
 
 def mcp_extra_installed() -> bool:
     try:
-        import mcp  # noqa: F401
+        from mcp.server.mcpserver import MCPServer  # noqa: F401
         return True
     except ImportError:
-        return False
+        try:
+            from mcp.server.fastmcp import FastMCP  # noqa: F401
+            return True
+        except ImportError:
+            return False
 
 
 def resolve_mcp_launch(override: str | None = None) -> dict[str, list[str] | str]:

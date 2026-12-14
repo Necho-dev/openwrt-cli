@@ -27,3 +27,12 @@ jobs:
           TERMINAL_WIDTH: "80"
           TERM: xterm-256color
         run: poetry run pytest -m "not live"
+      - name: MCP 1.x compatibility tests
+        if: matrix.python-version == '3.12'
+        env:
+          COLUMNS: "80"
+          TERMINAL_WIDTH: "80"
+          TERM: xterm-256color
+        run: |
+          poetry run pip install --upgrade "mcp>=1.9.0,<2"
+          poetry run pytest tests/test_mcp_server.py tests/test_mcp_samples.py tests/test_passwall2_enhancements.py tests/test_skill_mcp_cli.py

@@ -10,6 +10,17 @@ GitHub Release 正文使用英文，并附上本节的链接。
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-15
+
+### 优化
+
+- 将可选依赖 `mcp` 的版本范围放宽为 `mcp>=1.9.0,<3`，使 `openwrt-cli[mcp]` 可与 `mcp` 1.x 及 `mcp` 2.x 包在同一 Python 环境中和平共存。
+- 优化 MCP 扩展检测（`mcp_extra_installed`）以校验 `MCPServer` 或 `FastMCP` 可导入，并在 CI 中补充 `mcp` 1.x 兼容测试步骤。
+
+### 修复
+
+- 修复在 `mcp` 2.x 环境下启动 `openwrt-mcp` 报 `ModuleNotFoundError: No module named 'mcp.server.fastmcp'` 的问题：优先加载 `mcp.server.mcpserver.MCPServer`，并在 1.x 环境自动回退到 `mcp.server.fastmcp.FastMCP`。
+
 ## [1.4.1] - 2026-12-10
 
 ### 新增

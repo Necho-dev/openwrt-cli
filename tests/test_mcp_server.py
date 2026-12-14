@@ -36,9 +36,10 @@ def test_write_tools_have_destructive_hint():
     for name in writes:
         tool = tools[name]
         ann: ToolAnnotations = tool.annotations
-        assert ann.destructiveHint is True
-        assert ann.readOnlyHint is False
-    assert tools["doctor"].annotations.readOnlyHint is True
+        hints = ann.model_dump(by_alias=True)
+        assert hints["destructiveHint"] is True
+        assert hints["readOnlyHint"] is False
+    assert tools["doctor"].annotations.model_dump(by_alias=True)["readOnlyHint"] is True
     assert "system_reboot" not in tools
     assert "backup_restore" not in tools
 

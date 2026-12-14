@@ -401,11 +401,12 @@ def test_new_mcp_tools_permissions():
     }
     for name in expected_read:
         assert name in tools
-        assert tools[name].annotations.readOnlyHint is True
+        assert tools[name].annotations.model_dump(by_alias=True)["readOnlyHint"] is True
     for name in expected_write:
         assert name in tools
-        assert tools[name].annotations.readOnlyHint is False
-        assert tools[name].annotations.destructiveHint is True
+        hints = tools[name].annotations.model_dump(by_alias=True)
+        assert hints["readOnlyHint"] is False
+        assert hints["destructiveHint"] is True
 
     readonly_cfg = normalize_config({"mcp": {"mode": "readonly"}})
     assert check_call("passwall2.rules", readonly_cfg) is None

@@ -1,4 +1,4 @@
-"""OpenWrt FastMCP server. Importing this module requires the mcp extra."""
+"""OpenWrt MCP server (compatible with mcp 1.x and 2.x). Importing this module requires the mcp extra."""
 
 from __future__ import annotations
 
@@ -13,7 +13,10 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as _MCPServer
 from mcp.types import ToolAnnotations
 
 from openwrt_cli.core.config import ConfigManager, McpModeError, mcp_mode
@@ -44,7 +47,7 @@ _forwarding_preview_lock = threading.Lock()
 _session = McpSession()
 _runtime_log: RuntimeLog | None = None
 _WRITE_NAMES = frozenset(tool.name for tool in TOOLS if tool.level == "write")
-mcp = FastMCP("OpenWrt")
+mcp = _MCPServer("OpenWrt")
 
 
 def _bind_session(session: McpSession) -> McpSession:
@@ -725,7 +728,7 @@ async def user_key_add(key_file: str | None = None, profile: str | None = None) 
 
 
 def registered_tools() -> dict[str, Any]:
-    """FastMCP tool registry (name → Tool). Layout differs across mcp versions."""
+    """MCP tool registry (name → Tool). Layout differs across mcp versions."""
     manager = getattr(mcp, "_tool_manager", None)
     if manager is None:
         return {}

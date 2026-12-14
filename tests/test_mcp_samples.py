@@ -146,14 +146,14 @@ def test_samples_query_validates_and_does_not_create_database(sampling_fixture):
     ]:
         assert asyncio.run(server.samples_query(**kwargs))["error"] == error
 
-    annotations = server.registered_tools()["samples_query"].annotations
-    assert annotations.readOnlyHint is True
-    assert annotations.destructiveHint is False
-    assert annotations.openWorldHint is False
+    annotations = server.registered_tools()["samples_query"].annotations.model_dump(by_alias=True)
+    assert annotations["readOnlyHint"] is True
+    assert annotations["destructiveHint"] is False
+    assert annotations["openWorldHint"] is False
     assert "samples.query" not in server.write_tool_names()
 
     wire = asyncio.run(server.mcp.call_tool("samples_query", {"source": "system", "profile": "shop"}))
-    blocks = wire[0] if isinstance(wire, tuple) else wire
+    blocks = wire.content if hasattr(wire, "content") else (wire[0] if isinstance(wire, tuple) else wire)
     payload = blocks if isinstance(blocks, dict) else json.loads(blocks[0].text)
     assert payload["profile"] == "shop"
     assert payload["database"] == "missing"
